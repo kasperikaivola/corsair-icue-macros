@@ -1,0 +1,7 @@
+// Optional user settings for the extension (%APPDATA%\Code\User\settings.json).
+{
+  // Light these tasks' keys however they're started (Ctrl+Shift+B, Run Task menu, ...).
+  "gkeys.taskKeys": { "build": "G10", "test": "G17", "build & deploy": "G16" },
+  // Show any debug session on G11, even one started with plain F5.
+  "gkeys.debugKey": "G11"
+}

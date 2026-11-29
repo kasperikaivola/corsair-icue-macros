@@ -1,0 +1,19 @@
+// Merge into %APPDATA%\Code\User\keybindings.json.
+// In the iCUE profile linked to Code.exe, give each G-key a Keystroke action
+// with the combo shown here.
+[
+  // Row 4 - Build / Run
+  { "key": "ctrl+alt+shift+f5",  "command": "gkeys.runTask",        "args": { "task": "build", "key": "G10" } },
+  { "key": "ctrl+alt+shift+f6",  "command": "gkeys.startDebugging", "args": { "key": "G11" } },
+  // G12 -> plain Shift+F5 (stop debugging); G11 goes back to idle on its own.
+
+  // Row 5 - Git
+  { "key": "ctrl+alt+shift+f1",  "command": "git.stageAll" },        // G13
+  { "key": "ctrl+alt+shift+f2",  "command": "git.commit" },          // G14
+  { "key": "ctrl+alt+shift+f3",  "command": "git.sync" },            // G15
+
+  // Row 6 - Ship
+  { "key": "ctrl+alt+shift+f9",  "command": "gkeys.runTask",        "args": { "task": "build & deploy", "key": "G16" } },
+  { "key": "ctrl+alt+shift+f10", "command": "gkeys.runTask",        "args": { "task": "test", "key": "G17" } },
+  { "key": "ctrl+alt+shift+f11", "command": "testing.runAtCursor" }  // G18
+]

@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.log
+node_modules/
+vscode-extension/out/
+*.vsix

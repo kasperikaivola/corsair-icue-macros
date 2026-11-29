@@ -1,0 +1,27 @@
+{
+  // Copy to <project>/.vscode/tasks.json and replace the commands.
+  // Each project defines tasks with the same names, so the same G-key
+  // builds/deploys whatever project is open.
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "build",
+      "type": "shell",
+      "command": "npm run build",
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": "$tsc"
+    },
+    {
+      "label": "test",
+      "type": "shell",
+      "command": "npm test",
+      "group": "test"
+    },
+    {
+      // A single shell task (not dependsOn) so the extension gets a real exit code.
+      "label": "build & deploy",
+      "type": "shell",
+      "command": "npm run build && npm run deploy"
+    }
+  ]
+}

@@ -1,0 +1,75 @@
+{
+  "host": "127.0.0.1",
+  "port": 47800,
+  "fps": 30,
+  "device_model_contains": "K95",
+  "layer_priority": 200,
+  "colors": {
+    "running": [
+      0,
+      120,
+      255
+    ],
+    "success": [
+      0,
+      255,
+      60
+    ],
+    "failed": [
+      255,
+      0,
+      0
+    ],
+    "active": [
+      0,
+      220,
+      200
+    ]
+  },
+  "breathing_period_s": 1.6,
+  "breathing_min": 0.15,
+  "success_hold_s": 10,
+  "failed_hold_s": 0,
+  "fade_s": 1.5,
+  "arrange": {
+    "hotkey": "ctrl+alt+shift+f12",
+    "led_key": "G1",
+    "fill_order": [
+      "SAM0BC9",
+      "DEL4080",
+      "DELD070",
+      "ACI28A3"
+    ],
+    "monitors": {
+      "DELD070": {
+        "spans": {
+          "1": "max",
+          "2": [
+            [
+              0,
+              1
+            ],
+            [
+              2
+            ]
+          ]
+        }
+      }
+    },
+    "match_tolerance_px": 20,
+    "default_priority": 50,
+    "rules": [
+      {
+        "process": "firefox.exe",
+        "title": "Picture-in-Picture",
+        "ignore": true
+      },
+      {
+        "process": "firefox.exe",
+        "monitor": "DELD070",
+        "priority": 70
+      }
+    ],
+    "ignore_classes": []
+  }
+}

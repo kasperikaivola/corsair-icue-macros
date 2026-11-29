@@ -1,0 +1,59 @@
+{
+  "name": "gkeys-lights",
+  "displayName": "G-Key Lights",
+  "description": "Shows VS Code task and debug status on Corsair G-key lighting via the local gkeys daemon.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "private": true,
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": ["Other"],
+  "main": "./out/extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "contributes": {
+    "commands": [
+      { "command": "gkeys.runTask", "title": "G-Keys: Run Task with Lights" },
+      { "command": "gkeys.startDebugging", "title": "G-Keys: Start Debugging with Lights" },
+      { "command": "gkeys.ping", "title": "G-Keys: Check Daemon Connection" },
+      { "command": "gkeys.clear", "title": "G-Keys: Clear All Key Lights" }
+    ],
+    "configuration": {
+      "title": "G-Key Lights",
+      "properties": {
+        "gkeys.daemonUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:47800",
+          "description": "Base URL of the gkeys lighting daemon."
+        },
+        "gkeys.taskKeys": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "default": {},
+          "markdownDescription": "Task name to G-key, e.g. `{ \"build\": \"G10\" }`. These tasks light their key however they are started (Ctrl+Shift+B, menu, G-key...)."
+        },
+        "gkeys.debugKey": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "G-key that shows *active* while any debug session runs, e.g. `G11`. Empty = only sessions started via `gkeys.startDebugging`."
+        },
+        "gkeys.showProblemsOnFailure": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open the Problems panel when a tracked task fails."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package --allow-missing-repository --skip-license"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "@types/vscode": "^1.90.0",
+    "@vscode/vsce": "^3.2.0",
+    "typescript": "^5.6.0"
+  }
+}
