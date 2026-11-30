@@ -5,54 +5,243 @@
   "device_model_contains": "K95",
   "layer_priority": 200,
   "colors": {
-    "running": [
-      0,
-      120,
-      255
-    ],
-    "success": [
-      0,
-      255,
-      60
-    ],
-    "failed": [
-      255,
-      0,
-      0
-    ],
-    "active": [
-      0,
-      220,
-      200
-    ]
+    "running": [0, 120, 255],
+    "success": [0, 255, 60],
+    "failed": [255, 0, 0],
+    "active": [0, 220, 200]
   },
   "breathing_period_s": 1.6,
   "breathing_min": 0.15,
   "success_hold_s": 10,
   "failed_hold_s": 0,
   "fade_s": 1.5,
+  "keys": {
+    "G1": {
+      "label": "Tidy windows",
+      "color": [0, 80, 255],
+      "trigger": "ctrl+alt+shift+f12",
+      "action": {
+        "type": "arrange"
+      }
+    },
+    "G2": {
+      "label": "Layout 2",
+      "color": [0, 80, 255]
+    },
+    "G3": {
+      "label": "Layout 3",
+      "color": [0, 80, 255]
+    },
+    "G4": {
+      "label": "Dev workspace",
+      "color": [0, 220, 220]
+    },
+    "G5": {
+      "label": "Desktop left",
+      "color": [0, 220, 220],
+      "action": {
+        "type": "keys",
+        "keys": "win+ctrl+left"
+      }
+    },
+    "G6": {
+      "label": "Desktop right",
+      "color": [0, 220, 220],
+      "action": {
+        "type": "keys",
+        "keys": "win+ctrl+right"
+      }
+    },
+    "G7": {
+      "label": "Command Palette",
+      "color": [255, 200, 0],
+      "action": {
+        "type": "keys",
+        "keys": "win+alt+space"
+      }
+    },
+    "G8": {
+      "label": "Text Extractor",
+      "color": [255, 200, 0],
+      "action": {
+        "type": "keys",
+        "keys": "win+shift+t"
+      }
+    },
+    "G9": {
+      "label": "Color Picker",
+      "color": [255, 200, 0],
+      "action": {
+        "type": "keys",
+        "keys": "win+shift+c"
+      }
+    },
+    "G10": {
+      "label": "Build",
+      "color": [0, 60, 15],
+      "action": {
+        "type": "keys",
+        "keys": "mediaprev"
+      },
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "ctrl+alt+shift+f5"
+        }
+      }
+    },
+    "G11": {
+      "label": "Debug",
+      "color": [0, 60, 15],
+      "action": {
+        "type": "keys",
+        "keys": "mediaplay"
+      },
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "ctrl+alt+shift+f6"
+        }
+      }
+    },
+    "G12": {
+      "label": "Stop",
+      "color": [255, 100, 0],
+      "action": {
+        "type": "keys",
+        "keys": "medianext"
+      },
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "shift+f5"
+        }
+      }
+    },
+    "G13": {
+      "label": "Stage all",
+      "color": [150, 0, 255],
+      "action": {
+        "type": "keys",
+        "keys": "win+shift+s"
+      },
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "ctrl+alt+shift+f1"
+        }
+      }
+    },
+    "G14": {
+      "label": "Commit",
+      "color": [150, 0, 255],
+      "action": {
+        "type": "keys",
+        "keys": "win+v"
+      },
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "ctrl+alt+shift+f2"
+        }
+      }
+    },
+    "G15": {
+      "label": "Sync",
+      "color": [150, 0, 255],
+      "action": {
+        "type": "run",
+        "command": ["rundll32.exe", "user32.dll,LockWorkStation"]
+      },
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "ctrl+alt+shift+f3"
+        }
+      }
+    },
+    "G16": {
+      "label": "Deploy",
+      "color": [70, 0, 0],
+      "action": {
+        "type": "keys",
+        "keys": "volumemute"
+      },
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "ctrl+alt+shift+f9"
+        }
+      }
+    },
+    "G17": {
+      "label": "Run tests",
+      "color": [255, 100, 0],
+      "action": {
+        "type": "keys",
+        "keys": "volumedown"
+      },
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "ctrl+alt+shift+f10"
+        }
+      }
+    },
+    "G18": {
+      "label": "Test at cursor",
+      "color": [255, 100, 0],
+      "action": {
+        "type": "keys",
+        "keys": "volumeup"
+      },
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "ctrl+alt+shift+f11"
+        }
+      }
+    }
+  },
   "arrange": {
-    "hotkey": "ctrl+alt+shift+f12",
     "led_key": "G1",
-    "fill_order": [
-      "SAM0BC9",
-      "DEL4080",
-      "DELD070",
-      "ACI28A3"
-    ],
+    "ignore_monitors": ["PHL01EA"],
+    "slots": {
+      "DEL4080": {
+        "{B6186BA6-7727-4492-B0C3-8F3ADC8B0730}": {
+          "0": "Code - Insiders.exe",
+          "1": "Code - Insiders.exe"
+        }
+      },
+      "SAM0BC9": {
+        "{B6186BA6-7727-4492-B0C3-8F3ADC8B0730}": {
+          "0": "firefox.exe",
+          "1": "Code - Insiders.exe"
+        }
+      },
+      "DELD070": {
+        "{3ABCCB83-9481-4B5A-A7DA-CBA888A45269}": {
+          "0": "firefox.exe",
+          "1": "firefox.exe",
+          "2": "firefox.exe"
+        }
+      },
+      "ACI28A3": {
+        "{58541B50-A943-4302-82A0-83EF27D43C29}": {
+          "6": "GLMv5.exe",
+          "1": "explorer.exe",
+          "3": "explorer.exe",
+          "0": "notepad++.exe",
+          "4": "TidalNative.Avalonia.exe"
+        }
+      }
+    },
+    "fill_order": ["SAM0BC9", "DEL4080", "DELD070", "ACI28A3"],
     "monitors": {
       "DELD070": {
         "spans": {
           "1": "max",
-          "2": [
-            [
-              0,
-              1
-            ],
-            [
-              2
-            ]
-          ]
+          "2": [[0, 1], [2]]
         }
       }
     },
@@ -63,6 +252,11 @@
         "process": "firefox.exe",
         "title": "Picture-in-Picture",
         "ignore": true
+      },
+      {
+        "process": "Code - Insiders.exe",
+        "monitor": "DEL4080",
+        "priority": 80
       },
       {
         "process": "firefox.exe",

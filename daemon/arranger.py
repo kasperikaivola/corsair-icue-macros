@@ -6,8 +6,16 @@ geometry) and moves windows itself with SetWindowPos.
 
 Goal: every window visible, moving as few windows as possible.
 
+ 0. `slots` gives zones to programs (per FancyZones layout): a program's first windows
+    go to its zones, one each, even if they were visible elsewhere. Windows already
+    in one of those zones come first and stay; then others on that monitor, then the
+    most recently used. Nothing evicts them.
  1. Settled windows - already filling a zone, a block of adjacent zones, or
     maximized, and not covered by another settled window - stay where they are.
+    So do fully visible windows outside any zone, unless they cover a settled
+    window (then moving the floating one is the smallest fix). The zones such a
+    window touches count as taken. Windows on `ignore_monitors` never settle:
+    they are brought back to the managed monitors.
  2. Every other window, highest priority first, takes a free zone: its rule's
     preferred monitor(s) first, then `fill_order`.
  3. A preferred monitor that's full first makes a multi-zone window there give
@@ -16,8 +24,9 @@ Goal: every window visible, moving as few windows as possible.
     lowest-priority window on screen takes that window's slot (the loser stays put,
     now behind it). Otherwise it is stacked behind a window of the same app, or
     behind the lowest-priority window.
- 5. Monitors with `spans` re-flow when few windows land there (e.g. 1 window ->
-    maximized, 2 -> 2/3 + 1/3), choosing the mapping that moves the fewest windows.
+ 5. Monitors with `spans` that gained or resized a window above re-flow (e.g. 1
+    window -> maximized, 2 -> 2/3 + 1/3), choosing the mapping that moves the
+    fewest windows. Visible windows outside zones are never re-flowed.
 
 Standalone:
     python arranger.py --list       # monitors, zones, windows and where they sit
@@ -37,7 +46,6 @@ import logging
 import math
 import os
 import re
-import threading
 import uuid
 import winreg
 from dataclasses import dataclass, field
@@ -91,6 +99,7 @@ _sig(user32.EnumDisplayMonitors, wt.BOOL, wt.HDC, ctypes.c_void_p, MONITORENUMPR
 _sig(user32.GetMonitorInfoW, wt.BOOL, wt.HMONITOR, ctypes.c_void_p)
 _sig(user32.EnumDisplayDevicesW, wt.BOOL, wt.LPCWSTR, wt.DWORD, ctypes.c_void_p, wt.DWORD)
 _sig(user32.MonitorFromWindow, wt.HMONITOR, wt.HWND, wt.DWORD)
+_sig(user32.GetForegroundWindow, wt.HWND)
 _sig(user32.IsWindowVisible, wt.BOOL, wt.HWND)
 _sig(user32.IsIconic, wt.BOOL, wt.HWND)
 _sig(user32.IsZoomed, wt.BOOL, wt.HWND)
@@ -105,10 +114,6 @@ _sig(user32.GetWindowThreadProcessId, wt.DWORD, wt.HWND, ctypes.POINTER(wt.DWORD
 _sig(user32.SetWindowPos, wt.BOOL, wt.HWND, wt.HWND,
      ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT)
 _sig(user32.ShowWindow, wt.BOOL, wt.HWND, ctypes.c_int)
-_sig(user32.RegisterHotKey, wt.BOOL, wt.HWND, ctypes.c_int, wt.UINT, wt.UINT)
-_sig(user32.UnregisterHotKey, wt.BOOL, wt.HWND, ctypes.c_int)
-_sig(user32.GetMessageW, wt.BOOL, ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT)
-_sig(user32.PostThreadMessageW, wt.BOOL, wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM)
 _sig(user32.SetThreadDpiAwarenessContext, ctypes.c_void_p, ctypes.c_void_p)
 _sig(dwmapi.DwmGetWindowAttribute, ctypes.c_long, wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD)
 _sig(kernel32.OpenProcess, wt.HANDLE, wt.DWORD, wt.BOOL, wt.DWORD)
@@ -116,11 +121,10 @@ _sig(kernel32.QueryFullProcessImageNameW, wt.BOOL, wt.HANDLE, wt.DWORD, wt.LPWST
      ctypes.POINTER(wt.DWORD))
 _sig(kernel32.CloseHandle, wt.BOOL, wt.HANDLE)
 _sig(kernel32.ProcessIdToSessionId, wt.BOOL, wt.DWORD, ctypes.POINTER(wt.DWORD))
-_sig(kernel32.GetCurrentThreadId, wt.DWORD)
 
 GWL_STYLE, GWL_EXSTYLE, GW_OWNER = -16, -20, 4
 WS_CAPTION, WS_THICKFRAME = 0x00C00000, 0x00040000
-WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE = 0x00000080, 0x08000000
+WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT = 0x00000080, 0x08000000, 0x00000020
 DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_CLOAKED = 9, 14
 MONITOR_DEFAULTTONEAREST = 2
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER = 0x1, 0x2, 0x4
@@ -129,8 +133,6 @@ SW_MAXIMIZE, SW_SHOWNOACTIVATE = 3, 4
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 EDD_GET_DEVICE_INTERFACE_NAME, DISPLAY_DEVICE_ACTIVE = 1, 1
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-WM_HOTKEY, WM_QUIT = 0x0312, 0x0012
-MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x8, 0x4000
 
 # Shell surfaces and other windows that are never "app windows".
 IGNORE_CLASSES = {
@@ -194,6 +196,11 @@ def process_name(hwnd) -> str:
         kernel32.CloseHandle(h)
 
 
+def foreground_process() -> str:
+    hwnd = user32.GetForegroundWindow()
+    return process_name(hwnd) if hwnd else ""
+
+
 # ---- geometry ---------------------------------------------------------------
 
 
@@ -213,6 +220,27 @@ def bbox(rects) -> Rect:
 
 def close(a: Rect, b: Rect, tol: int) -> bool:
     return all(abs(x - y) <= tol for x, y in zip(a, b))
+
+
+def uncovered(r: Rect, covers) -> float:
+    """Fraction of r that none of the cover rects overlap."""
+    pieces = [r]
+    for c in covers:
+        nxt = []
+        for p in pieces:
+            i = intersect(p, c)
+            if i[0] >= i[2] or i[1] >= i[3]:
+                nxt.append(p)
+                continue
+            nxt += [q for q in ((p[0], p[1], p[2], i[1]), (p[0], i[3], p[2], p[3]),
+                                (p[0], i[1], i[0], i[3]), (i[2], i[1], p[2], i[3])) if area(q)]
+        pieces = nxt
+    return sum(map(area, pieces)) / max(1, area(r))
+
+
+def overlaps(a: Rect, b: Rect) -> bool:
+    """Ignores slivers (borders, rounding) under 2% of the smaller rect."""
+    return area(intersect(a, b)) > 0.02 * min(area(a), area(b))
 
 
 def center(r: Rect) -> tuple[float, float]:
@@ -323,9 +351,11 @@ class Monitor:
     work: Rect
     name: str = ""
     layout: str = ""
+    layout_id: str = ""  # custom layout uuid, or e.g. "rows:3" for a template
     zones: list[Rect] = field(default_factory=list)
     blocks: dict[tuple[int, ...], Rect] = field(default_factory=dict)
     managed: bool = False
+    ignored: bool = False  # in ignore_monitors: windows there are moved away
     spans: dict = field(default_factory=dict)
 
     def compute_blocks(self) -> None:
@@ -352,6 +382,7 @@ class Placement:
     mon: Monitor
     zones: tuple[int, ...]
     maximize: bool = False
+    keep: bool = False  # visible outside the zones: leave its size and position
 
 
 @dataclass(eq=False)
@@ -367,7 +398,9 @@ class Win:
     priority: int = 50
     prefer: list[str] = field(default_factory=list)
     prefer_zones: list[int] = field(default_factory=list)
+    pinned: bool = False
     current: tuple[int, ...] | None = None  # zones it fills now, on .monitor
+    visible: bool = False  # within its monitor and not covered by anything
     target: Placement | None = None
     under: "Win | None" = None  # overflow: stacked behind this window
 
@@ -421,7 +454,9 @@ def load_monitors(cfg: dict) -> list[Monitor]:
 
     fill = cfg.get("fill_order") or [m.name for m in mons]
     mcfg = cfg.get("monitors", {})
+    ignored = set(cfg.get("ignore_monitors", []))  # wins over fill_order and rules
     for m in mons:
+        m.ignored = m.name in ignored or m.model in ignored
         cands = [a for a in applied
                  if a["device"]["monitor"] == m.model and a["device"]["monitor-instance"] == m.instance]
         pick = next((a for a in cands if a["device"].get("virtual-desktop") == vd),
@@ -436,7 +471,7 @@ def load_monitors(cfg: dict) -> list[Monitor]:
             if not c:
                 log.warning("%s: custom layout %s not found", m.name, al["uuid"])
                 continue
-            m.layout = c["name"]
+            m.layout, m.layout_id = c["name"], al["uuid"]
             info = c["info"]
             if c["type"] == "grid":
                 sp = info.get("spacing", 0) if info.get("show-spacing") else 0
@@ -445,11 +480,12 @@ def load_monitors(cfg: dict) -> list[Monitor]:
                 m.zones = canvas_zones(info, m.work)
         else:
             m.layout = al["type"]
+            m.layout_id = f"{al['type']}:{al.get('zone-count', 0)}"
             info = _template_info(al["type"], int(al.get("zone-count", 0)))
             if info:
                 m.zones = grid_zones(info, m.work, spacing)
         m.compute_blocks()
-        m.managed = bool(m.zones) and (m.name in fill or m.model in fill)
+        m.managed = not m.ignored and bool(m.zones) and (m.name in fill or m.model in fill)
         m.spans = (mcfg.get(m.name) or mcfg.get(m.model) or {}).get("spans", {})
     return mons
 
@@ -482,14 +518,16 @@ def load_windows(monitors: list[Monitor], cfg: dict) -> list[Win]:
     tol = int(cfg.get("match_tolerance_px", 20))
     default_prio = int(cfg.get("default_priority", 50))
     own_pid = os.getpid()
+    min_visible = float(cfg.get("visible_threshold", 0.97))
 
     wins = []
+    above: list[Rect] = []  # everything higher in z-order that can hide a window
     for z, h in enumerate(hwnds):
         if not user32.IsWindowVisible(h) or user32.IsIconic(h) or user32.GetWindow(h, GW_OWNER):
             continue
         style = user32.GetWindowLongW(h, GWL_STYLE) & 0xFFFFFFFF
         ex = user32.GetWindowLongW(h, GWL_EXSTYLE) & 0xFFFFFFFF
-        if ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) or not style & WS_THICKFRAME:
+        if ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT):
             continue
         if is_cloaked(h):
             continue
@@ -501,23 +539,31 @@ def load_windows(monitors: list[Monitor], cfg: dict) -> list[Win]:
         user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
         if pid.value == own_pid:
             continue
-        mon = by_handle.get(user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST))
-        if mon is None or not mon.managed:
-            continue  # windows on unmanaged monitors are left alone
-        frame = frame_rect(h)
-        maximized = bool(user32.IsZoomed(h))
-        if not maximized and not style & WS_CAPTION and close(frame, mon.rect, 2):
-            continue  # borderless fullscreen (games, video)
         pname = process_name(h)
         rule = match_rule(rules, pname, cls, title)
         if rule.get("ignore"):
             continue
+        frame = frame_rect(h)
+        covers = list(above)
+        above.append(frame)
+        mon = by_handle.get(user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST))
+        if mon is None or not (mon.managed or mon.ignored):
+            continue  # other monitors' windows are left alone
+        if not style & WS_THICKFRAME:
+            continue  # can't be resized
+        maximized = bool(user32.IsZoomed(h))
+        if not maximized and not style & WS_CAPTION and close(frame, mon.rect, 2):
+            continue  # borderless fullscreen (games, video)
         prefer = rule.get("monitor", [])
         w = Win(h, title, cls, pname, z, frame, maximized, mon,
                 priority=int(rule.get("priority", default_prio)),
                 prefer=[prefer] if isinstance(prefer, str) else list(prefer),
                 prefer_zones=list(rule.get("zones", [])))
-        if maximized:
+        w.visible = (mon.managed and uncovered(frame, covers) >= min_visible
+                     and area(intersect(frame, mon.work)) >= min_visible * area(frame))
+        if not mon.managed:
+            pass  # on an ignored monitor: always needs a new place
+        elif maximized:
             w.current = tuple(range(len(mon.zones)))
         else:
             w.current = next((zs for zs, r in mon.blocks.items() if close(frame, r, tol)), None)
@@ -539,8 +585,8 @@ def plan(monitors: list[Monitor], wins: list[Win], cfg: dict) -> None:
 
     occ: dict[tuple[Monitor, int], Win] = {}
 
-    def take(w: Win, m: Monitor, zones, maximize=False):
-        w.target = Placement(m, tuple(sorted(zones)), maximize)
+    def take(w: Win, m: Monitor, zones, maximize=False, keep=False):
+        w.target = Placement(m, tuple(sorted(zones)), maximize, keep)
         for z in zones:
             occ[(m, z)] = w
 
@@ -580,13 +626,51 @@ def plan(monitors: list[Monitor], wins: list[Win], cfg: dict) -> None:
         out = [by_name[n] for n in w.prefer if n in by_name]
         return list(dict.fromkeys(out + fill))
 
+    # 0. zones that belong to a program
+    slots: dict[str, list[tuple[Monitor, int]]] = {}
+    for m in managed:
+        by_layout = cfg.get("slots", {}).get(m.name, {})
+        for z, program in sorted(by_layout.get(m.layout_id, {}).items(), key=lambda kv: int(kv[0])):
+            if program and int(z) < len(m.zones):
+                slots.setdefault(program.lower(), []).append((m, int(z)))
+    for program, places in slots.items():
+        waiting = sorted((w for w in wins if w.process.lower() == program), key=lambda w: w.z)
+
+        def pin(w: Win, place: tuple[Monitor, int]):
+            take(w, place[0], [place[1]])
+            w.pinned = True
+            waiting.remove(w)
+            places.remove(place)
+
+        for place in list(places):  # windows already in place
+            w = next((w for w in waiting if w.monitor is place[0] and not w.maximized
+                      and w.current == (place[1],)), None)
+            if w:
+                pin(w, place)
+        for w in list(waiting):  # then windows on the same monitor, to the nearest zone
+            near = [p for p in places if p[0] is w.monitor]
+            if near:
+                pin(w, min(near, key=lambda p: math.dist(center(p[0].zones[p[1]]), center(w.frame))))
+        for w in list(waiting)[:len(places)]:  # then the most recently used
+            pin(w, places[0])
+
     # 1. settled windows keep their place; the topmost wins a contested zone
     unsettled = []
-    for w in sorted(wins, key=lambda w: w.z):
+    for w in sorted((w for w in wins if not w.pinned), key=lambda w: w.z):
         if w.current is not None and all((w.monitor, z) not in occ for z in w.current):
             take(w, w.monitor, w.current, maximize=w.maximized)
         else:
             unsettled.append(w)
+
+    # ... and so do visible windows outside zones, unless they cover a kept one
+    kept = [w.target.mon.placement_rect(w.target.zones) if w.pinned else w.frame
+            for w in wins if w.target]
+    for w in list(unsettled):
+        if w.visible and not any(overlaps(w.frame, r) for r in kept):
+            touched = [i for i, r in enumerate(w.monitor.zones) if overlaps(w.frame, r)]
+            take(w, w.monitor, touched, keep=True)
+            kept.append(w.frame)
+            unsettled.remove(w)
 
     # 2-4. everything else, most important first
     unsettled.sort(key=lambda w: (-w.priority, w.z))
@@ -615,8 +699,8 @@ def plan(monitors: list[Monitor], wins: list[Win], cfg: dict) -> None:
         if not hs:
             continue
         rank = {m: i for i, m in enumerate(mons)}
-        low = min(hs, key=lambda h: (h.priority, rank.get(h.target.mon, 99), -h.z))
-        if w.priority > low.priority:
+        low = min(hs, key=lambda h: (h.pinned, h.priority, rank.get(h.target.mon, 99), -h.z))
+        if w.priority > low.priority and not low.pinned:
             p = low.target
             release(low)
             take(w, p.mon, p.zones, p.maximize)
@@ -630,8 +714,10 @@ def plan(monitors: list[Monitor], wins: list[Win], cfg: dict) -> None:
     for m in managed:
         hs = [h for h in holders() if h.target.mon is m]
         spec = m.spans.get(str(len(hs))) if hs else None
-        if not spec:
+        if not spec or any(h.pinned for h in hs):
             continue
+        if all(h.target.keep or (h.monitor is m and h.current == h.target.zones) for h in hs):
+            continue  # nothing changes here, so leave visible windows alone
         everything = tuple(range(len(m.zones)))
         groups = [(True, everything)] if spec == "max" else [(False, tuple(sorted(g))) for g in spec]
         if len(groups) != len(hs):
@@ -639,14 +725,20 @@ def plan(monitors: list[Monitor], wins: list[Win], cfg: dict) -> None:
             continue
 
         def cost(perm):
-            moves = sum(h.monitor is not m or h.current != g for h, (_, g) in zip(hs, perm))
+            moves = sum(not h.target.keep and (h.monitor is not m or h.current != g)
+                        for h, (_, g) in zip(hs, perm))
             drift = sum(not set(h.target.zones) & set(g) for h, (_, g) in zip(hs, perm))
             return (moves, drift)
 
-        best = min(itertools.permutations(groups), key=cost)
-        for h, (maximize, g) in zip(hs, best):
-            release(h)
-            take(h, m, g, maximize)
+        perms = [p for p in itertools.permutations(groups)
+                 if all(not h.target.keep or set(h.target.zones) <= set(g)
+                        for h, (_, g) in zip(hs, p))]
+        if not perms:
+            continue
+        for h, (maximize, g) in zip(hs, min(perms, key=cost)):
+            if not h.target.keep:
+                release(h)
+                take(h, m, g, maximize)
 
 
 def resolve(w: Win) -> tuple[Placement | None, Win | None]:
@@ -668,7 +760,7 @@ def move_window(w: Win, rect: Rect, maximize: bool) -> bool:
         return False
     if user32.IsZoomed(h):
         user32.ShowWindow(h, SW_SHOWNOACTIVATE)  # restore first, or SetWindowPos is ignored
-    for _ in range(2):  # second pass fixes border insets after a DPI change
+    for _ in range(3):  # later passes fix border insets after a DPI change
         outer, frame = window_rect(h), frame_rect(h)
         dl, dt = frame[0] - outer[0], frame[1] - outer[1]
         dr, db = outer[2] - frame[2], outer[3] - frame[3]
@@ -704,6 +796,8 @@ def arrange(cfg: dict, dry_run: bool = False) -> dict:
         p, host = resolve(w)
         if p is None:
             continue
+        if host is None and p.keep:
+            continue
         unchanged = w.monitor is p.mon and w.current == p.zones and (w.maximized or not p.maximize)
         if host is not None:
             stacks.append((w, host))
@@ -731,6 +825,34 @@ def arrange(cfg: dict, dry_run: bool = False) -> dict:
             "dry_run": dry_run, "actions": actions}
 
 
+def monitor_title(m: Monitor) -> str:
+    """The monitor's own name from its EDID, e.g. 'DELL U2713HM'."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Enum\DISPLAY"
+                            rf"\{m.model}\{m.instance}\Device Parameters") as k:
+            edid, _ = winreg.QueryValueEx(k, "EDID")
+    except OSError:
+        return m.name
+    for i in range(54, 126, 18):
+        if edid[i:i + 5] == b"\0\0\0\xfc\0":
+            return edid[i + 5:i + 18].split(b"\n")[0].decode("cp437").strip() or m.name
+    return m.name
+
+
+def layout_snapshot(cfg: dict) -> dict:
+    """Monitors, their FancyZones tiles and the running programs, for the GUI."""
+    user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+    monitors = load_monitors(cfg)
+    return {
+        "monitors": [{"name": m.name, "title": monitor_title(m), "rect": list(m.rect),
+                      "work": list(m.work), "layout": m.layout, "layout_id": m.layout_id,
+                      "zones": [list(z) for z in m.zones], "managed": m.managed,
+                      "ignored": m.ignored} for m in monitors],
+        "programs": sorted({w.process for w in load_windows(monitors, cfg) if w.process},
+                           key=str.lower),
+    }
+
+
 def describe(cfg: dict) -> str:
     user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
     monitors = load_monitors(cfg)
@@ -742,65 +864,10 @@ def describe(cfg: dict) -> str:
     lines.append("Windows (top of z-order first):")
     for w in load_windows(monitors, cfg):
         where = ("maximized" if w.maximized else
-                 f"zone {'+'.join(str(z + 1) for z in w.current)}" if w.current else "unzoned")
+                 f"zone {'+'.join(str(z + 1) for z in w.current)}" if w.current else
+                 "unzoned, fully visible" if w.visible else "unzoned")
         lines.append(f"  [{w.priority:>3}] {w.label():<64} {w.monitor.name:<10} {where}")
     return "\n".join(lines)
-
-
-# ---- global hotkey ----------------------------------------------------------------
-
-_VK_NAMES = {"pause": 0x13, "scrolllock": 0x91, "insert": 0x2D, "home": 0x24, "end": 0x23,
-             "pageup": 0x21, "pagedown": 0x22, "space": 0x20, "enter": 0x0D}
-
-
-def parse_hotkey(combo: str) -> tuple[int, int]:
-    mods, vk = 0, None
-    for part in combo.lower().replace(" ", "").split("+"):
-        if part in ("ctrl", "control"):
-            mods |= MOD_CONTROL
-        elif part == "alt":
-            mods |= MOD_ALT
-        elif part == "shift":
-            mods |= MOD_SHIFT
-        elif part in ("win", "super"):
-            mods |= MOD_WIN
-        elif re.fullmatch(r"f([1-9]|1\d|2[0-4])", part):
-            vk = 0x70 + int(part[1:]) - 1
-        elif len(part) == 1 and part.isalnum():
-            vk = ord(part.upper())
-        elif part in _VK_NAMES:
-            vk = _VK_NAMES[part]
-        else:
-            raise ValueError(f"unknown key {part!r} in hotkey {combo!r}")
-    if vk is None:
-        raise ValueError(f"hotkey {combo!r} has no key")
-    return mods, vk
-
-
-class Hotkey(threading.Thread):
-    """RegisterHotKey on a thread with its own message loop."""
-
-    def __init__(self, combo: str, callback):
-        super().__init__(name="hotkey", daemon=True)
-        self.combo, self.callback = combo, callback
-        self.mods, self.vk = parse_hotkey(combo)
-        self.tid = 0
-
-    def run(self) -> None:
-        self.tid = kernel32.GetCurrentThreadId()
-        if not user32.RegisterHotKey(None, 1, self.mods | MOD_NOREPEAT, self.vk):
-            log.error("Hotkey %s is already taken by another app", self.combo)
-            return
-        log.info("Arrange hotkey: %s", self.combo)
-        msg = wt.MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            if msg.message == WM_HOTKEY:
-                threading.Thread(target=self.callback, name="arrange", daemon=True).start()
-        user32.UnregisterHotKey(None, 1)
-
-    def stop(self) -> None:
-        if self.tid:
-            user32.PostThreadMessageW(self.tid, WM_QUIT, 0, 0)
 
 
 def main() -> None:

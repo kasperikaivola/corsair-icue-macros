@@ -1,6 +1,6 @@
 // Merge into %APPDATA%\Code\User\keybindings.json.
-// In the iCUE profile linked to Code.exe, give each G-key a Keystroke action
-// with the combo shown here.
+// The daemon sends these combos when a G-key is pressed in VS Code
+// (daemon/config.json > keys > apps).
 [
   // Row 4 - Build / Run
   { "key": "ctrl+alt+shift+f5",  "command": "gkeys.runTask",        "args": { "task": "build", "key": "G10" } },

@@ -11,6 +11,8 @@ localhost HTTP API:
                  {"key": 10, "state": "failed", "color": [255, 0, 128]}
     POST /clear                                                -> all keys idle
     POST /arrange {"dry_run": false}                           -> tidy windows (arranger.py)
+    POST /reload                                               -> re-read config.json
+    POST /macro {"key": "G1"}                                  -> run a key's action
     GET  /state                                                -> current states
     GET  /health                                               -> session info
 
@@ -23,6 +25,7 @@ import argparse
 import json
 import logging
 import math
+import queue
 import threading
 import time
 from dataclasses import dataclass
@@ -34,6 +37,8 @@ from cuesdk import (
     CorsairDeviceFilter,
     CorsairDeviceType,
     CorsairError,
+    CorsairEventId,
+    CorsairKeyEventConfiguration,
     CorsairLedColor,
     CorsairLedGroup,
     CorsairSessionState,
@@ -41,6 +46,7 @@ from cuesdk import (
 )
 
 import arranger
+import macros
 
 log = logging.getLogger("gkeys")
 
@@ -76,11 +82,19 @@ class Lights:
         self.sdk = CueSdk()
         self.lock = threading.Lock()
         self.keys: dict[int, KeyState] = {}
+        self.base: dict[int, tuple[int, int, int]] = {}  # resting colors
+        self._touched: set[int] = set()  # keys to keep sending, so they can be handed back
+        self._apply_base(cfg)
         self.device_id: str | None = None
         self.device_model: str | None = None
         self.available: set[int] = set()  # G-key numbers the device reports
         self.session_state = CorsairSessionState.CSS_Invalid
+        self.presses: queue.SimpleQueue[int] = queue.SimpleQueue()  # G-keys pressed
+        self.macro_keys = False  # iCUE delivers G-key presses to us
+        self._intercepted: set[int] = set()
+        self._handlers: list = []  # ctypes callbacks the DLL may still call
         self._needs_init = threading.Event()
+        self._needs_apply = threading.Event()
         self._stop = threading.Event()
 
     # ---- SDK session -----------------------------------------------------
@@ -96,7 +110,8 @@ class Lights:
         # cuesdk 4.0.84 drops its ctypes callback *before* CorsairDisconnect, and the
         # DLL then fires a final state change into freed memory (0xC000001D crash).
         # Holding our own reference keeps the callback alive for the call.
-        keepalive = getattr(self.sdk, "session_state_changed_event_handler", None)
+        keepalive = (getattr(self.sdk, "session_state_changed_event_handler", None),
+                     getattr(self.sdk, "event_handler", None))
         try:
             self.sdk.disconnect()
         except Exception:  # noqa: BLE001 - best effort on shutdown
@@ -111,6 +126,48 @@ class Lights:
             self._needs_init.set()
         else:
             self.device_id = None
+            self.macro_keys = False
+
+    def _on_event(self, evt) -> None:
+        # Runs on an SDK thread: only queue it.
+        if int(evt.id.value) == CorsairEventId.CEI_KeyEvent and evt.data.is_pressed:
+            self.presses.put(int(evt.data.key_id.value))
+
+    def _listen(self, device_id: str) -> bool:
+        """Subscribe to G-key presses. Needs key-listening access, which keeps
+        lighting shared. Returns False if iCUE refuses."""
+        err = self.sdk.request_control(device_id, CorsairAccessLevel.CAL_ExclusiveKeyEventsListening)
+        if err != CorsairError.CE_Success:
+            log.warning("G-key listening refused (%s); macros only work by shortcut", err)
+            return False
+        if handler := getattr(self.sdk, "event_handler", None):
+            self._handlers.append(handler)  # see stop(): must outlive the unsubscribe
+            self.sdk.unsubscribe_from_events()
+        err = self.sdk.subscribe_for_events(self._on_event)
+        if err != CorsairError.CE_Success:
+            log.warning("subscribe_for_events: %s", err)
+            return False
+        self._intercepted = set()
+        return True
+
+    def _apply_settings(self) -> None:
+        """Layer priority, and take over exactly the keys that have an action."""
+        self.sdk.set_layer_priority(int(self.cfg.get("layer_priority", 200)))
+        if not self.macro_keys:
+            return
+        want = {parse_key(n) for n, k in self.cfg.get("keys", {}).items() if macros.has_action(k)}
+        want &= self.available
+        for n in sorted(want ^ self._intercepted):
+            err = self.sdk.configure_key_event(
+                self.device_id, CorsairKeyEventConfiguration(key_id=n, is_intercepted=n in want))
+            if err != CorsairError.CE_Success:
+                log.warning("G%d: configure_key_event(%s): %s", n, n in want, err)
+            elif n in want:
+                self._intercepted.add(n)
+            else:
+                self._intercepted.discard(n)
+        log.info("Handling presses of: %s",
+                 ", ".join(f"G{n}" for n in sorted(self._intercepted)) or "none")
 
     def _init_device(self) -> None:
         devices, err = self.sdk.get_devices(
@@ -126,11 +183,11 @@ class Lights:
         ids = {p.id for p in positions or []}
         self.available = {n for n in range(1, MAX_GKEY + 1) if gkey_luid(n) in ids}
 
-        err = self.sdk.request_control(dev.device_id, CorsairAccessLevel.CAL_Shared)
-        if err != CorsairError.CE_Success:
-            log.warning("request_control(shared) returned %s", err)
-        self.sdk.set_layer_priority(int(self.cfg.get("layer_priority", 200)))
-
+        self.macro_keys = self._listen(dev.device_id)
+        if not self.macro_keys:
+            err = self.sdk.request_control(dev.device_id, CorsairAccessLevel.CAL_Shared)
+            if err != CorsairError.CE_Success:
+                log.warning("request_control(shared) returned %s", err)
         self.device_id, self.device_model = dev.device_id, dev.model
         log.info(
             "Using %s - G-keys available: %s",
@@ -140,6 +197,17 @@ class Lights:
 
     # ---- state -----------------------------------------------------------
 
+    def _apply_base(self, cfg: dict) -> None:
+        self.base = {parse_key(n): tuple(k["color"])
+                     for n, k in cfg.get("keys", {}).items() if k.get("color")}
+        self._touched |= self.base.keys()
+
+    def reconfigure(self, cfg: dict) -> None:
+        with self.lock:
+            self.cfg = cfg
+            self._apply_base(cfg)
+        self._needs_apply.set()
+
     def set_state(self, n: int, state: str, color=None) -> None:
         if state not in STATES:
             raise ValueError(f"unknown state {state!r}; expected one of {STATES}")
@@ -148,6 +216,16 @@ class Lights:
                 state, time.monotonic(), tuple(color) if color else None
             )
         log.info("G%d -> %s", n, state)
+
+    def flash(self, key, state: str) -> None:
+        try:
+            n = parse_key(key)
+        except ValueError:
+            return
+        self.set_state(n, state)
+        t = threading.Timer(1.5, self.set_state, (n, "idle"))
+        t.daemon = True
+        t.start()
 
     def clear(self) -> None:
         now = time.monotonic()
@@ -161,14 +239,16 @@ class Lights:
 
     # ---- rendering -------------------------------------------------------
 
-    def _color_for(self, ks: KeyState, now: float):
+    def _color_for(self, n: int, ks: KeyState, now: float):
         """Return (r, g, b, a) for a key. a=0 hands the key back to iCUE."""
+        rest = self.base.get(n)
+        resting = (*rest, 255) if rest else (0, 0, 0, 0)
         c = self.cfg
         elapsed = now - ks.since
         base = ks.color or tuple(c["colors"].get(ks.state, (0, 0, 0)))
 
         if ks.state == "idle":
-            return (0, 0, 0, 0)
+            return resting
 
         if ks.state == "running":
             lo = c["breathing_min"]
@@ -181,14 +261,17 @@ class Lights:
             t = (elapsed - hold) / max(c["fade_s"], 1e-3)
             if t >= 1:
                 ks.state = "idle"  # fade finished; caller holds the lock
-                return (0, 0, 0, 0)
+                return resting
+            if rest:
+                return (*(int(b + (q - b) * t) for b, q in zip(base, rest)), 255)
             return (*base, int(255 * (1 - t)))
 
         return (*base, 255)
 
     def _render_loop(self) -> None:
-        frame = 1 / float(self.cfg.get("fps", 30))
+        idle = KeyState()
         while not self._stop.is_set():
+            frame = 1 / float(self.cfg.get("fps", 30))
             start = time.monotonic()
             if self._needs_init.is_set():
                 self._needs_init.clear()
@@ -196,14 +279,22 @@ class Lights:
                     self._init_device()
                 except Exception:  # noqa: BLE001
                     log.exception("Device init failed")
+                self._needs_apply.set()
+            if self.device_id and self._needs_apply.is_set():
+                self._needs_apply.clear()
+                try:
+                    self._apply_settings()
+                except Exception:  # noqa: BLE001
+                    log.exception("Applying settings failed")
 
             if self.device_id:
                 with self.lock:
                     leds = []
-                    for n, ks in self.keys.items():
+                    self._touched |= self.keys.keys()
+                    for n in sorted(self._touched):
                         if self.available and n not in self.available:
                             continue
-                        r, g, b, a = self._color_for(ks, start)
+                        r, g, b, a = self._color_for(n, self.keys.get(n, idle), start)
                         leds.append(CorsairLedColor(id=gkey_luid(n), r=r, g=g, b=b, a=a))
                 if leds:
                     err = self.sdk.set_led_colors(self.device_id, leds)
@@ -235,16 +326,95 @@ class Arrange:
             self.lock.release()
         led = self.cfg.get("led_key")
         if led and not dry_run:
-            n = parse_key(led)
-            self.lights.set_state(n, "failed" if "error" in result else "success")
-            threading.Timer(1.5, self.lights.set_state, (n, "idle")).start()
+            self.lights.flash(led, "failed" if "error" in result else "success")
         return result
+
+
+# ---- macros and config ---------------------------------------------------
+
+
+class App:
+    """Ties config, lights, arranger and macros together."""
+
+    def __init__(self, path: Path, cfg: dict):
+        self.path, self.cfg = path, cfg
+        self.lights = Lights(cfg)
+        self.arrange = Arrange(cfg.get("arrange", {}), self.lights)
+        self.hotkeys = macros.Hotkeys(self.on_hotkey)
+        self._reload_lock = threading.Lock()
+
+    def start(self) -> None:
+        self.lights.start()
+        self.hotkeys.start()
+        self.apply_hotkeys()
+        threading.Thread(target=self._press_loop, name="presses", daemon=True).start()
+
+    def _press_loop(self) -> None:
+        while True:
+            n = self.lights.presses.get()
+            log.info("G%d pressed", n)
+            # Only keys we took over: iCUE runs its own action for the rest.
+            if n in self.lights._intercepted:
+                threading.Thread(target=self.on_hotkey, args=(f"G{n}",), daemon=True).start()
+
+    def stop(self) -> None:
+        self.hotkeys.stop()
+        self.lights.stop()
+
+    def apply_hotkeys(self) -> list[str]:
+        combos = {n: k["trigger"] for n, k in self.cfg.get("keys", {}).items()
+                  if k.get("trigger") and macros.has_action(k)}
+        if legacy := self.cfg.get("arrange", {}).get("hotkey"):
+            combos["arrange"] = legacy
+        return self.hotkeys.set(combos)
+
+    def reload(self) -> dict:
+        with self._reload_lock:
+            cfg = load_config(self.path)
+            warnings = []
+            for name in ("host", "port"):
+                if cfg.get(name) != self.cfg.get(name):
+                    warnings.append(f"{name} changes need a daemon restart")
+            self.cfg = cfg
+            self.lights.reconfigure(cfg)
+            self.arrange.cfg = cfg.get("arrange", {})
+            warnings += self.apply_hotkeys()
+            log.info("Config reloaded")
+            return {"ok": True, "warnings": warnings}
+
+    def run_macro(self, name: str, app: str | None) -> bool:
+        action = macros.action_for(self.cfg.get("keys", {}).get(name, {}), app)
+        if action.get("type", "none") == "none":
+            return False
+        log.info("%s: running %s (app: %s)", name, action["type"], app)
+        macros.run_action(action, self.arrange)
+        return True
+
+    def on_hotkey(self, name: str) -> None:
+        try:
+            if name == "arrange":
+                self.arrange()
+            else:
+                self.run_macro(name, arranger.foreground_process())
+        except Exception as e:  # noqa: BLE001 - a bad macro must not kill the daemon
+            log.error("%s: macro failed: %s", name, e)
+            self.lights.flash(name, "failed")
+
+
+def load_config(path: Path) -> dict:
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    problems = macros.validate_config(cfg)
+    if problems:
+        raise ValueError("; ".join(problems))
+    return cfg
 
 
 # ---- HTTP API ------------------------------------------------------------
 
 
-def make_handler(lights: Lights, arrange: Arrange):
+def make_handler(app: App):
+    lights, arrange = app.lights, app.arrange
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):  # route through logging
             log.debug("http: " + fmt, *args)
@@ -266,15 +436,26 @@ def make_handler(lights: Lights, arrange: Arrange):
                     "connected": lights.device_id is not None,
                     "device": lights.device_model,
                     "gkeys": sorted(lights.available),
+                    "macro_keys": lights.macro_keys,
                 })
             self._send(404, {"error": "not found"})
 
         def do_POST(self):
             try:
+                # A web page could POST here; browsers always add Origin, our clients don't.
+                if self.path in ("/macro", "/reload", "/arrange") and self.headers.get("origin"):
+                    return self._send(403, {"error": "not allowed from a browser"})
                 length = int(self.headers.get("content-length") or 0)
                 body = json.loads(self.rfile.read(length) or b"{}")
                 if self.path == "/led":
                     lights.set_state(parse_key(body["key"]), body["state"], body.get("color"))
+                    return self._send(200, {"ok": True})
+                if self.path == "/reload":
+                    return self._send(200, app.reload())
+                if self.path == "/macro":
+                    name = f"G{parse_key(body['key'])}"
+                    if not app.run_macro(name, body.get("app")):
+                        raise ValueError(f"{name} has no action here")
                     return self._send(200, {"ok": True})
                 if self.path == "/arrange":
                     result = arrange(bool(body.get("dry_run")))
@@ -285,6 +466,9 @@ def make_handler(lights: Lights, arrange: Arrange):
                 self._send(404, {"error": "not found"})
             except (KeyError, ValueError, json.JSONDecodeError) as e:
                 self._send(400, {"error": str(e)})
+            except (OSError, RuntimeError) as e:  # a macro or file that didn't work
+                log.error("%s failed: %s", self.path, e)
+                self._send(500, {"error": str(e)})
 
     return Handler
 
@@ -323,24 +507,25 @@ def main() -> None:
         handlers=handlers or [logging.NullHandler()],
     )
 
-    cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
-    lights = Lights(cfg)
-    lights.start()
+    path = Path(args.config)
+    try:
+        cfg = load_config(path)
+    except (OSError, ValueError) as e:
+        log.error("%s: %s", path, e)
+        raise SystemExit(1) from e
 
     if args.demo:
+        lights = Lights(cfg)
+        lights.start()
         time.sleep(2)  # let the session connect
         run_demo(lights)
         lights.stop()
         return
 
-    arrange = Arrange(cfg.get("arrange", {}), lights)
-    hotkey = None
-    if combo := cfg.get("arrange", {}).get("hotkey"):
-        hotkey = arranger.Hotkey(combo, arrange)
-        hotkey.start()
-
+    app = App(path, cfg)
     addr = (cfg.get("host", "127.0.0.1"), int(cfg.get("port", 47800)))
-    server = ThreadingHTTPServer(addr, make_handler(lights, arrange))
+    server = ThreadingHTTPServer(addr, make_handler(app))
+    app.start()
     log.info("Listening on http://%s:%d", *addr)
     try:
         server.serve_forever()
@@ -348,9 +533,7 @@ def main() -> None:
         pass
     finally:
         server.server_close()
-        if hotkey:
-            hotkey.stop()
-        lights.stop()
+        app.stop()
 
 
 if __name__ == "__main__":

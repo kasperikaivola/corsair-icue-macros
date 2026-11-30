@@ -5,6 +5,7 @@ task runs, then turns green or red depending on the result.
 
 - `daemon/` – Python service that colors individual G-keys via the iCUE SDK.
 - `vscode-extension/` – reports VS Code task and debug status to the daemon.
+- `scripts/` – install the extension and run the daemon.
 - `examples/` – keybindings, tasks and settings to copy into VS Code.
 
 ## Setup
@@ -12,28 +13,33 @@ task runs, then turns green or red depending on the result.
 1. **iCUE:** Settings → enable **SDK**.
 2. **Daemon**
    ```
-   cd daemon
-   python -m venv .venv
-   .venv\Scripts\pip install -r requirements.txt
-   .venv\Scripts\python spike_test.py     # first: check your keyboard supports everything
-   .venv\Scripts\python gkeys_daemon.py   # then run it
+   scripts\run-daemon.cmd            # set up Python on first run, then (re)start in the background
+   scripts\run-daemon.cmd -Console   # run in this window with verbose logging
+   scripts\run-daemon.cmd -Stop
    ```
-   To start at login, put a shortcut to `daemon\run-daemon.cmd` in `shell:startup`.
+   To start at login, put a shortcut to `scripts\run-daemon.cmd` in `shell:startup`.
+   To check what your keyboard supports, run `daemon\.venv\Scripts\python daemon\spike_test.py`.
 3. **Extension**
    ```
-   code --install-extension vscode-extension\gkeys-lights-0.1.0.vsix
+   scripts\install-extension.cmd                # VS Code Insiders, or stable if that's all you have
+   scripts\install-extension.cmd -Editor code   # a specific editor
    ```
    Run **G-Keys: Check Daemon Connection** from the command palette.
 4. **VS Code bindings:** copy from `examples/keybindings.jsonc` into your user
    keybindings and `examples/tasks.json` into a project's `.vscode/`.
-5. **iCUE G-keys:** in a profile linked to `Code.exe`, give each G-key a
-   *Keystroke* action matching its keybinding (e.g. G10 → `Ctrl+Alt+Shift+F5`).
+
+**Editor:** `scripts/run-gui.cmd` edits key colors, actions, status effects and which
+program belongs in each FancyZones tile. Saving applies to the running daemon.
+
+Nothing needs to be bound in iCUE. Each key's resting color, action and per-app
+actions are under `keys` in `daemon/config.json`; while the daemon runs, it handles the
+G-keys that have an action. `trigger` is an optional extra keyboard shortcut.
 
 ## Key states
 
 | State | Effect | Set when |
 |---|---|---|
-| idle | iCUE profile color | default |
+| idle | the key's resting color, or the iCUE profile color | default |
 | running | breathing blue | task started |
 | success | green, fades after 10 s | exit code 0 |
 | failed | red until next run | non-zero exit |
@@ -43,7 +49,7 @@ Colors and timings: `daemon/config.json`.
 
 ## Tidy windows
 
-`Ctrl+Alt+Shift+F12` (bind it to G1 in iCUE) arranges every window into your
+G1 (or `Ctrl+Alt+Shift+F12`) arranges every window into your
 FancyZones zones across all monitors so everything is visible, moving as few
 windows as possible. Priorities, preferred monitors and the order in which
 monitors are filled live under `arrange` in `daemon/config.json`.

@@ -7,13 +7,14 @@ VS Code builds → G10 breathes blue while building → green on success / red o
 ## Architecture
 
 ```
-G-key ─(iCUE keystroke action)→ Ctrl+Alt+Shift+Fn ─→ VS Code keybinding
+G-key ─(iCUE SDK key event)→ daemon ─(sends Ctrl+Alt+Shift+Fn)→ VS Code keybinding
    └→ vscode-extension: gkeys.runTask {task, key}
          task events ─HTTP→ daemon (127.0.0.1:47800) ─iCUE SDK v4 (shared mode)→ G-key LED
 ```
 
-- **iCUE stays in charge** of key bindings and base lighting. The daemon only
-  overrides the G-keys it has state for; alpha=0 hands a key back to the profile.
+- **No iCUE setup** beyond enabling the SDK. The daemon takes over presses of exactly the
+  G-keys that have an action; iCUE keeps the rest, and all non-G-key lighting.
+  alpha=0 hands a key's lighting back to the profile.
 - `daemon/` – Python 3.14, `cuesdk` 4.0.84 (official ctypes binding, bundles the DLL).
   Owns per-key state and renders at 30 fps. Stdlib HTTP server, no other deps.
 - `vscode-extension/` – TypeScript, no runtime deps. Translates task/debug
@@ -22,11 +23,24 @@ G-key ─(iCUE keystroke action)→ Ctrl+Alt+Shift+Fn ─→ VS Code keybinding
 ### Daemon HTTP API
 - `POST /led {"key": "G10"|10, "state": <state>, "color"?: [r,g,b]}`
 - `POST /arrange {"dry_run"?: bool}` – tidy windows (see below)
+- `POST /reload` – re-read config.json (400 and keeps the old one if invalid)
+- `POST /macro {"key"}` – run that key's action now
 - `POST /clear`, `GET /state`, `GET /health`
+- `/macro`, `/reload`, `/arrange` refuse requests with an `Origin` header (web pages).
 - States: `idle` (iCUE shows through) · `running` (breathing) · `success`
   (solid, fades after `success_hold_s`) · `failed` (solid until next state;
   `failed_hold_s: 0`) · `active` (solid, e.g. debug session alive)
 - All timing/colors in `daemon/config.json`.
+
+### Keys: resting colors and macros (`config.json > keys`, `daemon/macros.py`)
+- Per key, all optional: `label`, `color` (resting color; missing = iCUE profile color),
+  `action` (`none`, `arrange`, `keys`, `open`, `run`), `apps` (process name → action, used
+  when that program is in the foreground), `trigger` (optional extra global hotkey).
+- Presses need `CAL_ExclusiveKeyEventsListening` (lighting stays shared); with less,
+  `configure_key_event` returns `CE_InvalidOperation`. `is_intercepted=True` stops iCUE's own
+  action. If refused, the daemon falls back to triggers only (`/health` → `macro_keys`).
+- `macros.validate_config()` is the one authority on validity (daemon start, reload, GUI).
+- Keep resting colors distinct from the status colors (G10/G11/G16 are dimmed for that).
 
 ### SDK facts (verified against cuesdk 4.0.84 source)
 - LED id = `(group << 16) | index`; G-keys are group `CLG_KeyboardGKeys = 1`, index = G number.
@@ -39,7 +53,7 @@ G-key ─(iCUE keystroke action)→ Ctrl+Alt+Shift+Fn ─→ VS Code keybinding
 
 ## Window arranger (`daemon/arranger.py`)
 
-One shortcut (`arrange.hotkey`, default `Ctrl+Alt+Shift+F12`, meant for G1) tidies
+G1's macro (`keys.G1`, trigger `Ctrl+Alt+Shift+F12`, action `arrange`) tidies
 the whole desktop: **every window visible, moving as few as possible.**
 
 - Zone geometry comes from FancyZones' own files (`%LOCALAPPDATA%\Microsoft\PowerToys\FancyZones`:
@@ -48,21 +62,38 @@ the whole desktop: **every window visible, moving as few as possible.**
   Windows are moved with `SetWindowPos`, not via FancyZones (it has no API), so
   FancyZones doesn't consider them "zoned".
 - Algorithm: settled windows (filling a zone / adjacent-zone block / maximized,
-  not covered) stay → others by priority take free zones (rule's preferred monitor,
+  not covered) and fully visible unzoned windows (`visible_threshold`, default 0.97)
+  that don't cover a settled one stay → others by priority take free zones (rule's preferred monitor,
   then `fill_order`) → split multi-zone windows → overlap: higher priority evicts the
   lowest-priority window (which stays put, behind), else stack behind same app /
-  lowest priority → monitors with `spans` re-flow (DELD070: 1 → maximized,
+  lowest priority → monitors with `spans` that changed re-flow (DELD070: 1 → maximized,
   2 → 2/3 + 1/3) with the fewest moves.
-- Config: `config.json > arrange` (`fill_order`, `monitors.<model>.spans`, `rules`
-  matching `process`/`class`/`title` → `priority`, `monitor`, `zones`, `ignore`).
-  Monitors not in `fill_order` (PHL01EA) and their windows are left alone.
+- Config: `config.json > arrange` (`ignore_monitors`, `fill_order`, `monitors.<model>.spans`, `rules`
+  matching `process`/`class`/`title` → `priority`, `monitor`, `zones` (0-based), `ignore`).
+  `slots`: monitor → layout id → zone (0-based, string) → program. That program's first windows
+  always go to those zones (already there first, then same monitor, then most recent), even if
+  visible elsewhere, and can't be evicted: VS Code → both halves of DEL4080. Keyed by layout id
+  so switching FancyZones layouts keeps each layout's assignments.
+  `ignore_monitors` (model ids) wins over `fill_order` and rules: nothing is moved
+  onto those monitors, and windows already there are brought back. Monitors merely
+  missing from `fill_order` are left alone entirely.
 - Ignored: minimized, cloaked (other virtual desktops), tool/owned/non-resizable
   windows, borderless fullscreen, Firefox Picture-in-Picture.
+- Voicemeeter (not resizable) is never moved and its area isn't reserved; overlap is accepted.
 - Elevated windows can't be moved by a non-elevated daemon (logged, skipped).
 - Always try `python arranger.py --list` / `--dry-run` first; they move nothing.
 
-Monitors here: DEL4080 (left) and SAM0BC9 (primary) – "Inverse Priority Grid" 3 cols;
-DELD070 – vertical 1440×2560, "Vertical 3"; ACI28A3 – 4K, 7 zones (last resort).
+Monitors here: DEL4080 (left) and SAM0BC9 (primary) – "Horizontal 2" (two halves);
+DELD070 – vertical 1440×2560, "Vertical 3"; ACI28A3 – ASUS 4K, 7 zones (last resort);
+PHL01EA – Philips TV, usually off, ignored.
+
+## GUI (`daemon/gui.py`, `daemon/gui_model.py`)
+
+tkinter, stdlib only; all non-Tk logic is in `gui_model.py`. Edits `config.json` (atomic save, `.bak`,
+keeps unknown fields), then `POST /reload`. Tabs: key, status effects, window layout (`arrange.slots`).
+Dark mode by default, stored in `%LOCALAPPDATA%/gkeys-gui/settings.json`.
+- Tests must not show windows or take focus: `python -m unittest test_gui_model` and
+  `gui.py --smoke --config <temp copy>`. Never run them against the real config.
 
 ## Intended 18-key layout (from planning)
 
@@ -75,23 +106,27 @@ DELD070 – vertical 1440×2560, "Vertical 3"; ACI28A3 – 4K, 7 zones (last res
 | 5 Git | G13–G15 | Snip · Clipboard history · Lock | stage all · commit · sync | purple |
 | 6 Ship | G16–G18 | mute · vol− · vol+ | **Deploy** (red, far corner) · run tests · test at cursor | red/orange |
 
-iCUE profile linked to `Code.exe` switches rows 4–6. Example bindings in `examples/`.
+The VS Code column is each key's `apps` entry for `Code - Insiders.exe` (the VS Code used on
+this machine; user dir `%APPDATA%/Code - Insiders/User`, CLI `code-insiders`). G2–G4 have no
+action yet (no FancyZones layout hotkeys or PowerToys Workspace exist). Example bindings in `examples/`.
 
 ## Status
 
 - [x] Daemon: HTTP API, state machine, breathing/fade, reconnect-on-session-change. Smoke-tested without hardware.
 - [x] Extension: compiles, packages (`gkeys-lights-0.1.0.vsix`).
 - [x] Arranger: planner tested on synthetic scenarios; `--list`/`--dry-run` verified on the real desktop.
-- [ ] Arranger has not yet moved real windows (only dry runs so far).
-- [ ] **Not yet run against the real keyboard / iCUE** (iCUE wasn't running when this was built).
+- [x] Real move off the TV (250 % → 100 % DPI, normal and maximized) tested with a throwaway window: within 4 px.
+- [x] Full tidy run on the real desktop via G1's macro (2026-11-30).
+- [x] Real hardware (2026-11-30): daemon connects to the K95 RGB, gets shared control, accepts LED writes without SDK errors. Extension installed in VS Code Insiders.
+- [x] LED read-back from iCUE: all 18 resting colors, failed, breathing and clear are correct.
+- [x] Macros: hotkey → action, reload and failure handling tested.
+- [x] Direct G-key presses confirmed on the real keyboard (G1, G5, G6).
 
 ## Open questions – answer by running `daemon/spike_test.py`
-1. Does the original K95 RGB expose G1–G18 in the SDK's G-key LED group?
-2. Shared mode: does coloring only G10 leave other keys on the iCUE profile?
-3. Does alpha=0 return a key to the profile color (vs. black)? If black, idle
-   must instead stop sending that LED or call `release_control` + re-request.
-4. Do G-key presses arrive as `CEI_KeyEvent`? If yes, the daemon could handle
-   presses itself (no iCUE macro needed) – see roadmap.
+1. ~~Does the original K95 RGB expose G1–G18 in the SDK's G-key LED group?~~ **Yes**, group 1, indices 1–18.
+2. ~~Shared mode: does coloring only G10 leave other keys on the iCUE profile?~~ **Yes** (read-back).
+3. ~~Does alpha=0 return a key to the profile color (vs. black)?~~ **Yes** (read-back).
+4. ~~Do G-key presses arrive as `CEI_KeyEvent`?~~ **Yes**, confirmed with physical presses.
 
 ## Gotchas
 - Compound tasks (`dependsOn`) have no process/exit code; extension infers
@@ -101,7 +136,6 @@ iCUE profile linked to `Code.exe` switches rows 4–6. Example bindings in `exam
 - F5 debugging isn't a task; tracked via debug session events (`active` → `idle`).
 
 ## Roadmap ideas
-- SDK key events → daemon-side actions for non-VS Code keys.
 - Git row: commit key lit only when the repo is dirty, sync key when behind remote.
 - Deploy key mirrors GitHub Actions status (poll `gh run list`).
 - Mic-mute key red while muted; Pomodoro progress across rows.
@@ -114,9 +148,8 @@ python -m venv .venv && .venv\Scripts\pip install -r requirements.txt
 .venv\Scripts\python gkeys_daemon.py -v     # run in console
 .venv\Scripts\python gkeys_daemon.py --demo # cycle all effects on G1..G18
 python arranger.py --list | --dry-run       # inspect / plan window tidy (moves nothing)
-run-daemon.cmd                              # background (pythonw), logs to gkeys.log
 
-cd vscode-extension
-npm install && npm run compile && npm run package
-code --install-extension gkeys-lights-0.1.0.vsix
+scripts\run-daemon.cmd [-Console | -Stop]    # (re)start in background, logs to daemon/gkeys.log; sets up venv
+scripts\install-extension.cmd [-Editor code] # build, package, install (default: Insiders)
+scripts/run-gui.cmd                          # config editor
 ```
