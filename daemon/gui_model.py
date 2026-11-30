@@ -29,6 +29,7 @@ except ImportError:  # run from another directory
 
 parse_combo = macros.parse_combo
 ACTION_TYPES = macros.ACTION_TYPES
+DEFAULT_PRESET = "Default"
 
 KEY_COUNT = 18
 COLUMNS = 3
@@ -39,17 +40,23 @@ COLOR_STATES = ("running", "success", "failed", "active")
 # What the daemon assumes when a setting is missing (display only; never written unasked).
 SETTING_DEFAULTS = {"fps": 30, "layer_priority": 200, "breathing_period_s": 1.6,
                     "breathing_min": 0.15, "success_hold_s": 10, "failed_hold_s": 0,
-                    "fade_s": 1.5}
+                    "fade_s": 1.5, "run_as_admin": False}
 DEFAULT_STATE_COLORS = {"running": [0, 120, 255], "success": [0, 255, 60],
                         "failed": [255, 0, 0], "active": [0, 220, 200]}
 
 ACTION_LABELS = {
     "none": "Nothing (the key does nothing here)",
     "arrange": "Tidy windows",
+    "snap": "Snap the active window to the grid",
     "keys": "Send a key combination",
+    "powertoys": "Launch a PowerToys tool",
     "open": "Open a URL, file, folder or app",
     "run": "Run a program",
 }
+SNAP_LABELS = {"left": "Left (like Win+Left)", "right": "Right (like Win+Right)",
+               "up": "Up (like Win+Up)", "down": "Down (like Win+Down)"}
+POWERTOYS_TOOLS = macros.POWERTOYS_TOOLS
+POWERTOYS_LABELS = {tid: label for tid, label, _, _ in POWERTOYS_TOOLS}
 
 
 @dataclass(frozen=True)
@@ -208,7 +215,7 @@ _MOD_VKS = {0x10: "shift", 0xA0: "shift", 0xA1: "shift",
             0x11: "ctrl", 0xA2: "ctrl", 0xA3: "ctrl",
             0x12: "alt", 0xA4: "alt", 0xA5: "alt",
             0x5B: "win", 0x5C: "win"}
-# Tk on Windows puts these bits in event.state
+# modifier bits of the `state` argument to ComboRecorder.press
 _STATE_SHIFT, _STATE_CTRL, _STATE_ALT = 0x1, 0x4, 0x20000
 
 
@@ -279,8 +286,8 @@ class ComboRecorder:
 
 # ---- actions ------------------------------------------------------------------
 
-ACTION_FIELDS = {"none": (), "arrange": (), "keys": ("keys",), "open": ("target",),
-                 "run": ("command", "cwd")}
+ACTION_FIELDS = {"none": (), "arrange": ("preset",), "snap": ("direction",), "keys": ("keys",),
+                 "powertoys": ("tool",), "open": ("target",), "run": ("command", "cwd")}
 
 
 def normalize_action(a) -> dict:
@@ -291,6 +298,10 @@ def normalize_action(a) -> dict:
     out: dict[str, Any] = {"type": t}
     for f in ACTION_FIELDS.get(t, ()):
         v = a.get(f)
+        if f == "preset" and isinstance(v, str):
+            v = v.strip()
+            if not v or v.lower() == DEFAULT_PRESET.lower():
+                v = None
         if f == "cwd":
             v = v or None
         if f == "command":
@@ -315,9 +326,14 @@ def action_summary(a) -> str:
     if t == "none":
         return ""
     if t == "arrange":
-        return "tidy windows"
+        return f"tidy ({n['preset']})" if n.get("preset") else "tidy windows"
+    if t == "snap":
+        return "snap " + str(n.get("direction", "?"))
     if t == "keys":
         return "keys " + str(n.get("keys", "?"))
+    if t == "powertoys":
+        tid = str(n.get("tool", ""))
+        return POWERTOYS_LABELS.get(tid, tid or "PowerToys")
     if t == "open":
         return "open " + str(n.get("target", "?"))
     if t == "run":
@@ -376,6 +392,7 @@ def _reject_constant(name):
 
 _ENTRY_ORDER = ("label", "color", "trigger", "action", "apps")
 SUGGESTED_APP = "Code - Insiders.exe"
+UNDO_STEPS = 100
 
 
 def _digest(b: bytes) -> str:
@@ -388,6 +405,7 @@ class ConfigDoc:
     def __init__(self, path: str, data: dict, raw: bytes):
         self.path = os.path.abspath(path)
         self.data = data
+        self._history: list[dict] = []  # what was saved before each save
         self._set_baseline(raw)
 
     # -- loading
@@ -428,7 +446,24 @@ class ConfigDoc:
         """Discard edits and re-read the file. On error the current state is kept."""
         data, raw = self._read(self.path)
         self.data = data
+        self._history.clear()  # the file may hold someone else's changes now
         self._set_baseline(raw)
+
+    # -- undo
+    @property
+    def can_undo(self) -> bool:
+        return self.dirty or bool(self._history)
+
+    def undo(self) -> bool:
+        """One step back: drop unsaved edits, else return to what was saved before.
+        The caller saves the result with record=False. False if there is nothing."""
+        if self.dirty:
+            self.data = copy.deepcopy(self._base_data)
+        elif self._history:
+            self.data = self._history.pop()
+        else:
+            return False
+        return True
 
     # -- state
     @property
@@ -550,6 +585,21 @@ class ConfigDoc:
         k = self._base_data.get("keys")
         return isinstance(k, dict) and name in k
 
+    def is_key_clear(self, name: str) -> bool:
+        """True if `name` has no macro/label/trigger/apps and its lighting is off or unset."""
+        e = self.get_key(name)
+        color = e.get("color")
+        return not (e.get("label") or e.get("trigger") or e.get("apps")
+                    or normalize_action(e.get("action"))["type"] != "none"
+                    or (color is not None and color != [0, 0, 0]))
+
+    def clear_key(self, name: str) -> bool:
+        """Remove `name`'s macro, label, trigger and apps, and set its key lighting to RGB off."""
+        if name not in KEY_NAMES:
+            raise KeyError(name)
+        return self.update_key(name, label="", color=[0, 0, 0], trigger="",
+                               action={"type": "none"}, apps=None)
+
     def _insert_key(self, keys: dict, name: str, entry: dict) -> None:
         n = key_number(name)
         items = list(keys.items())
@@ -561,6 +611,29 @@ class ConfigDoc:
         items.insert(pos, (name, entry))
         keys.clear()
         keys.update(items)
+
+    def swap_keys(self, a: str, b: str) -> bool:
+        """Exchange everything configured for two keys. The key that flashes after a
+        tidy (arrange.led_key) moves along."""
+        for name in (a, b):
+            if name not in KEY_NAMES:
+                raise KeyError(name)
+        keys = self._keys()
+        first, second = keys.get(a), keys.get(b)
+        if a == b or dumps(first) == dumps(second):
+            return False
+        keys = self._keys(create=True)
+        for name, entry in ((a, second), (b, first)):
+            if entry is None:
+                keys.pop(name, None)
+            elif name in keys:
+                keys[name] = entry
+            else:
+                self._insert_key(keys, name, entry)
+        arrange = self.data.get("arrange")
+        if isinstance(arrange, dict) and arrange.get("led_key") in (a, b):
+            arrange["led_key"] = b if arrange["led_key"] == a else a
+        return True
 
     # -- per-app actions
     def get_apps(self, name: str) -> dict:
@@ -687,8 +760,8 @@ class ConfigDoc:
         colors[state] = list(color)
         return True
 
-    # -- arrange.slots: monitor -> layout id -> zone index (string) -> program
-    def _slots(self, create: bool = False) -> dict:
+    # -- arrange.slots and presets: monitor -> layout id -> zone index (string) -> program
+    def _arrange(self, create: bool = False) -> dict:
         arrange = self.data.get("arrange")
         if arrange is None:
             if not create:
@@ -696,18 +769,129 @@ class ConfigDoc:
             arrange = self.data["arrange"] = {}
         if not isinstance(arrange, dict):
             raise ConfigError("'arrange' in the config is not an object; fix it in the file first.")
-        slots = arrange.get("slots")
+        return arrange
+
+    def _presets(self, create: bool = False) -> dict:
+        arrange = self._arrange(create=create)
+        if not create and not arrange:
+            return {}
+        presets = arrange.get("presets")
+        if presets is None:
+            if not create:
+                return {}
+            presets = arrange["presets"] = {}
+        if not isinstance(presets, dict):
+            raise ConfigError("'arrange.presets' is not an object; fix it in the file first.")
+        return presets
+
+    def _preset_container(self, preset: str | None = None, create: bool = False) -> dict:
+        if not preset or preset == DEFAULT_PRESET:
+            return self._arrange(create=create)
+        presets = self._presets(create=create)
+        if preset not in presets:
+            if not create:
+                return {}
+            raise ConfigError(f"Unknown layout preset {preset!r}.")
+        entry = presets[preset]
+        if not isinstance(entry, dict):
+            raise ConfigError(f"'arrange.presets.{preset}' is not an object.")
+        return entry
+
+    def list_presets(self) -> list[str]:
+        return [DEFAULT_PRESET] + [str(k) for k in self._presets()]
+
+    def preset_exists(self, preset: str | None) -> bool:
+        return not preset or preset == DEFAULT_PRESET or preset in self._presets()
+
+    def _validate_preset_name(self, name: str, ignore: str | None = None) -> str:
+        t = (name or "").strip()
+        if not t:
+            raise ValueError("enter a preset name")
+        if t.lower() == DEFAULT_PRESET.lower():
+            raise ValueError(f"{DEFAULT_PRESET!r} is reserved for the main layout")
+        for existing in self._presets():
+            if existing != ignore and existing.lower() == t.lower():
+                raise ValueError(f"preset {existing!r} already exists")
+        return t
+
+    def create_preset(self, name: str, copy_from: str | None = None) -> str:
+        t = self._validate_preset_name(name)
+        entry: dict[str, Any] = {}
+        if copy_from:
+            src = self._preset_container(copy_from)
+            for k in ("slots", "layouts"):
+                if isinstance(src.get(k), dict) and src[k]:
+                    entry[k] = copy.deepcopy(src[k])
+        self._presets(create=True)[t] = entry
+        return t
+
+    def _iter_arrange_actions(self):
+        """Yield (owner_label, action_dict) for every key/app action with type == 'arrange'."""
+        keys = self._keys()
+        for key_name, k in keys.items():
+            if not isinstance(k, dict):
+                continue
+            a = k.get("action")
+            if isinstance(a, dict) and a.get("type") == "arrange":
+                yield key_name, a
+            apps = k.get("apps")
+            if isinstance(apps, dict):
+                for app_name, aa in apps.items():
+                    if isinstance(aa, dict) and aa.get("type") == "arrange":
+                        yield f"{key_name} ({app_name})", aa
+
+    def preset_users(self, preset: str) -> list[str]:
+        return [who for who, a in self._iter_arrange_actions() if a.get("preset") == preset]
+
+    def rename_preset(self, old: str, new: str) -> str:
+        if not old or old == DEFAULT_PRESET:
+            raise ValueError(f"can't rename {DEFAULT_PRESET!r}")
+        presets = self._presets()
+        if old not in presets:
+            raise KeyError(old)
+        t = self._validate_preset_name(new, ignore=old)
+        if t == old:
+            return t
+        items = [(t if k == old else k, v) for k, v in presets.items()]
+        presets.clear()
+        presets.update(items)
+        for _who, a in self._iter_arrange_actions():
+            if a.get("preset") == old:
+                a["preset"] = t
+        return t
+
+    def delete_preset(self, name: str, reset_keys: bool = True) -> bool:
+        if not name or name == DEFAULT_PRESET:
+            return False
+        presets = self._presets()
+        if name not in presets:
+            return False
+        del presets[name]
+        if not presets:
+            del self._arrange()["presets"]
+        if reset_keys:
+            for _who, a in self._iter_arrange_actions():
+                if a.get("preset") == name:
+                    a.pop("preset", None)
+        return True
+
+    def _slots(self, preset: str | None = None, create: bool = False) -> dict:
+        box = self._preset_container(preset, create=create)
+        if not create and not box:
+            return {}
+        slots = box.get("slots")
         if slots is None:
             if not create:
                 return {}
-            slots = arrange["slots"] = {}
+            slots = box["slots"] = {}
         if not isinstance(slots, dict):
-            raise ConfigError("'arrange.slots' is not an object; fix it in the file first.")
+            where = "arrange.slots" if not preset or preset == DEFAULT_PRESET else f"arrange.presets.{preset}.slots"
+            raise ConfigError(f"{where!r} is not an object; fix it in the file first.")
         return slots
 
-    def get_slots(self, monitor: str, layout_id: str) -> dict[int, str]:
+    def get_slots(self, monitor: str, layout_id: str, preset: str | None = None) -> dict[int, str]:
         """zone index (0-based) -> program for one monitor and layout."""
-        layouts = self._slots().get(monitor)
+        layouts = self._slots(preset).get(monitor)
         zones = layouts.get(layout_id) if isinstance(layouts, dict) else None
         out: dict[int, str] = {}
         if isinstance(zones, dict):
@@ -716,18 +900,20 @@ class ConfigDoc:
                     out[int(k)] = v
         return out
 
-    def get_slot(self, monitor: str, layout_id: str, zone: int) -> str | None:
-        return self.get_slots(monitor, layout_id).get(zone)
+    def get_slot(self, monitor: str, layout_id: str, zone: int,
+                 preset: str | None = None) -> str | None:
+        return self.get_slots(monitor, layout_id, preset).get(zone)
 
-    def set_slot(self, monitor: str, layout_id: str, zone: int, program) -> bool:
+    def set_slot(self, monitor: str, layout_id: str, zone: int, program,
+                 preset: str | None = None) -> bool:
         """Assign a program to a tile (None / '' / 'Any program' clears it). Other layouts and
         monitors are never touched; containers that become empty are removed."""
         program = normalize_program(program)
-        if self.get_slot(monitor, layout_id, zone) == program:
+        if self.get_slot(monitor, layout_id, zone, preset) == program:
             return False
         key = str(zone)
         if program is None:
-            slots = self._slots()
+            slots = self._slots(preset)
             layouts = slots.get(monitor)
             zones = layouts.get(layout_id) if isinstance(layouts, dict) else None
             if not isinstance(zones, dict) or key not in zones:
@@ -738,33 +924,70 @@ class ConfigDoc:
             if not layouts:
                 del slots[monitor]
             if not slots:
-                del self.data["arrange"]["slots"]
+                del self._preset_container(preset)["slots"]
             return True
-        slots = self._slots(create=True)
+        slots = self._slots(preset, create=True)
         layouts = slots.setdefault(monitor, {})
         if not isinstance(layouts, dict):
-            raise ConfigError(f"'arrange.slots.{monitor}' is not an object.")
+            raise ConfigError(f"'slots.{monitor}' is not an object.")
         zones = layouts.setdefault(layout_id, {})
         if not isinstance(zones, dict):
-            raise ConfigError(f"'arrange.slots.{monitor}' has a malformed layout entry.")
+            raise ConfigError(f"'slots.{monitor}' has a malformed layout entry.")
         zones[key] = program
         return True
 
-    def clear_layout_slots(self, monitor: str, layout_id: str) -> int:
+    def clear_layout_slots(self, monitor: str, layout_id: str,
+                           preset: str | None = None) -> int:
         """Clear every tile of one monitor's layout. Returns how many were cleared."""
         n = 0
-        for zone in list(self.get_slots(monitor, layout_id)):
-            n += self.set_slot(monitor, layout_id, zone, None)
+        for zone in list(self.get_slots(monitor, layout_id, preset)):
+            n += self.set_slot(monitor, layout_id, zone, None, preset)
         return n
 
+    def get_preset_layouts(self, preset: str | None = None) -> dict[str, str]:
+        layouts = self._preset_container(preset).get("layouts")
+        if not isinstance(layouts, dict):
+            return {}
+        return {k: v for k, v in layouts.items() if isinstance(k, str) and isinstance(v, str) and v}
+
+    def get_preset_layout(self, monitor: str, preset: str | None = None) -> str | None:
+        return self.get_preset_layouts(preset).get(monitor)
+
+    def set_preset_layout(self, monitor: str, layout_id: str | None,
+                          preset: str | None = None) -> bool:
+        lid = layout_id.strip() if isinstance(layout_id, str) and layout_id.strip() else None
+        if self.get_preset_layout(monitor, preset) == lid:
+            return False
+        box = self._preset_container(preset, create=lid is not None)
+        if lid is None:
+            layouts = box.get("layouts")
+            if not isinstance(layouts, dict) or monitor not in layouts:
+                return False
+            del layouts[monitor]
+            if not layouts:
+                del box["layouts"]
+            return True
+        layouts = box.get("layouts")
+        if layouts is None:
+            layouts = box["layouts"] = {}
+        if not isinstance(layouts, dict):
+            raise ConfigError("'layouts' in the config is not an object.")
+        layouts[monitor] = lid
+        return True
+
     def configured_programs(self) -> list[str]:
-        """Program names mentioned anywhere in the config (slots, arrange rules, key apps)."""
+        """Program names mentioned anywhere in the config (slots, presets, arrange rules)."""
         found: list[str] = []
-        for layouts in self._slots().values():
-            if isinstance(layouts, dict):
-                for zones in layouts.values():
-                    if isinstance(zones, dict):
-                        found += [v for v in zones.values() if isinstance(v, str)]
+        slot_maps = [self._slots()]
+        for p in self._presets().values():
+            if isinstance(p, dict) and isinstance(p.get("slots"), dict):
+                slot_maps.append(p["slots"])
+        for slots in slot_maps:
+            for layouts in slots.values():
+                if isinstance(layouts, dict):
+                    for zones in layouts.values():
+                        if isinstance(zones, dict):
+                            found += [v for v in zones.values() if isinstance(v, str)]
         arrange = self.data.get("arrange")
         for r in (arrange.get("rules") if isinstance(arrange, dict) else None) or []:
             if isinstance(r, dict) and isinstance(r.get("process"), str):
@@ -780,9 +1003,10 @@ class ConfigDoc:
             text = text.replace("\n", self._newline)
         return text.encode("utf-8")
 
-    def save(self, overwrite: bool = False) -> str:
+    def save(self, overwrite: bool = False, record: bool = True) -> str:
         """Validate, then write atomically (previous file kept as <name>.bak).
 
+        With `record`, undo() can later return to what the file held before.
         Raises ValidationFailed (nothing written) or ConflictError (file changed on disk,
         nothing written, unless overwrite=True). Returns the path written.
         """
@@ -815,6 +1039,8 @@ class ConfigDoc:
             except OSError:
                 pass
             raise
+        if record and dumps(self._base_data) != dumps(self.data):
+            self._history = self._history[1 - UNDO_STEPS:] + [self._base_data]
         self._set_baseline(payload)
         return self.path
 
@@ -884,15 +1110,25 @@ class DaemonClient:
             p["color"] = list(color)
         return self._call("POST", "/led", p)
 
+    def preview(self, key: str, color) -> Reply:
+        """Show a color on the keyboard without saving it; None ends the preview."""
+        return self._call("POST", "/led",
+                          {"key": key, "preview": list(color) if color else None})
+
     def clear(self) -> Reply:
         return self._call("POST", "/clear", {})
 
     def reload(self) -> Reply:
         return self._call("POST", "/reload", {})
 
-    def arrange(self, dry_run: bool = False) -> Reply:
+    def arrange(self, dry_run: bool = False, preset: str | None = None) -> Reply:
         """Tidy windows (or just plan it). Can take a few seconds."""
-        return self._call("POST", "/arrange", {"dry_run": True} if dry_run else {}, timeout=30)
+        payload: dict[str, Any] = {}
+        if dry_run:
+            payload["dry_run"] = True
+        if preset and preset != DEFAULT_PRESET:
+            payload["preset"] = preset
+        return self._call("POST", "/arrange", payload, timeout=30)
 
     def macro(self, key: str, app: str | None = None) -> Reply:
         p = {"key": key}
@@ -909,10 +1145,12 @@ def describe_health(r: Reply) -> tuple[str, str]:
     mk = d.get("macro_keys")
     presses = ("G-key presses: on" if mk is True else "G-key presses: off" if mk is False
                else "G-key presses: unknown")
+    admin = " (admin)" if d.get("elevated") else ""
     if d.get("connected"):
         dev = d.get("device") or "keyboard"
-        return ("ok" if mk is not False else "warn"),             f"Daemon running, connected to {dev}. {presses}"
-    return "warn", f"Daemon running, but not connected to the keyboard (iCUE closed?). {presses}"
+        return ("ok" if mk is not False else "warn"), \
+            f"Daemon running{admin}, connected to {dev}. {presses}"
+    return "warn", f"Daemon running{admin}, but not connected to the keyboard (iCUE closed?). {presses}"
 
 
 def describe_reload(r: Reply) -> tuple[bool, str]:
@@ -1101,15 +1339,33 @@ def parse_snapshot(raw) -> Snapshot:
 
         zones = [rect(z, "zone") for z in (m.get("zones") or [])]
         lid = m.get("layout_id")
+        options = []
+        for opt in (m.get("layout_options") or []):
+            if isinstance(opt, dict) and isinstance(opt.get("id"), str) and opt["id"]:
+                options.append({
+                    "id": opt["id"],
+                    "name": str(opt.get("name") or opt["id"]),
+                    "zones": [rect(z, "layout option zone") for z in (opt.get("zones") or [])],
+                })
         mons.append({
             "name": m["name"], "title": str(m.get("title") or m["name"]),
             "rect": rect(m.get("rect"), "rect"), "work": rect(m.get("work") or m.get("rect"), "work"),
             "layout": str(m.get("layout") or ""), "layout_id": str(lid) if lid else "",
             "zones": zones, "managed": bool(m.get("managed", True)),
             "ignored": bool(m.get("ignored", False)),
+            "layout_options": options,
         })
     progs = [p for p in (raw.get("programs") or []) if isinstance(p, str) and p.strip()]
     return Snapshot(mons, progs)
+
+
+def resolve_monitor_layout(mon: dict, override_id: str | None) -> tuple[str, str, list[list[float]]]:
+    """Effective (layout_name, layout_id, zones) for a monitor given an optional preset override."""
+    if override_id:
+        for opt in mon.get("layout_options") or ():
+            if opt["id"] == override_id:
+                return opt["name"], opt["id"], opt["zones"]
+    return mon["layout"], mon["layout_id"], mon["zones"]
 
 
 def monitor_editable(mon: dict) -> bool:
@@ -1132,20 +1388,91 @@ def default_snapshot_provider(arrange_cfg: dict) -> dict:
     return arranger.layout_snapshot(arrange_cfg)
 
 
-def fit_transform(rects, width: float, height: float, pad: float = 12.0):
-    """(scale, dx, dy) so that canvas = world * scale + offset fits all rects, centered, with
-    the same scale on both axes. Works with negative coordinates."""
-    rects = list(rects)
-    if not rects or width <= 2 * pad or height <= 2 * pad:
-        return 1.0, 0.0, 0.0
+def _world_bounds(rects) -> tuple[float, float, float, float, float, float, float, float] | None:
+    """(left, top, right, bottom, width, height, center_x, center_y) of rects, or None."""
+    if not rects:
+        return None
     l = min(r[0] for r in rects)
     t = min(r[1] for r in rects)
     rr = max(r[2] for r in rects)
     b = max(r[3] for r in rects)
     w, h = max(rr - l, 1.0), max(b - t, 1.0)
+    return l, t, rr, b, w, h, (l + rr) / 2, (t + b) / 2
+
+
+def fit_transform(rects, width: float, height: float, pad: float = 12.0):
+    """(scale, dx, dy) so that canvas = world * scale + offset fits all rects, centered, with
+    the same scale on both axes. Works with negative coordinates."""
+    rects = list(rects)
+    bounds = _world_bounds(rects)
+    if not bounds or width <= 2 * pad or height <= 2 * pad:
+        return 1.0, 0.0, 0.0
+    l, t, _rr, _b, w, h, _cx, _cy = bounds
     aw, ah = width - 2 * pad, height - 2 * pad
     s = min(aw / w, ah / h)
     return s, pad + (aw - w * s) / 2 - l * s, pad + (ah - h * s) / 2 - t * s
+
+
+def clamp_pan(rects, width: float, height: float, pad: float, zoom: float,
+              pan: tuple[float, float]) -> tuple[float, float]:
+    """Keep the zoomed world bounding box covering the padded viewport without drifting into void."""
+    rects = list(rects)
+    bounds = _world_bounds(rects)
+    if not bounds or width <= 2 * pad or height <= 2 * pad or zoom <= 1.0:
+        return 0.0, 0.0
+    _l, _t, _rr, _b, w, h, _cx, _cy = bounds
+    s0 = fit_transform(rects, width, height, pad)[0]
+    s = s0 * zoom
+    if s <= 0:
+        return 0.0, 0.0
+    max_px = max(0.0, w / 2 - (width - 2 * pad) / (2 * s))
+    max_py = max(0.0, h / 2 - (height - 2 * pad) / (2 * s))
+    return max(-max_px, min(max_px, float(pan[0]))), max(-max_py, min(max_py, float(pan[1])))
+
+
+def view_transform(rects, width: float, height: float, pad: float = 12.0,
+                   zoom: float = 1.0, pan: tuple[float, float] = (0.0, 0.0)):
+    """(scale, dx, dy) for `zoom` (>= 1) and world-space `pan` offset from the layout center."""
+    rects = list(rects)
+    bounds = _world_bounds(rects)
+    if not bounds or width <= 2 * pad or height <= 2 * pad:
+        return 1.0, 0.0, 0.0
+    zoom = max(1.0, float(zoom))
+    s0 = fit_transform(rects, width, height, pad)[0]
+    s = s0 * zoom
+    px, py = clamp_pan(rects, width, height, pad, zoom, pan)
+    _l, _t, _rr, _b, _w, _h, wcx, wcy = bounds
+    return s, width / 2 - (wcx + px) * s, height / 2 - (wcy + py) * s
+
+
+def zoom_at(rects, width: float, height: float, pad: float, zoom: float,
+            pan: tuple[float, float], cx: float, cy: float, factor: float,
+            max_zoom: float = 16.0) -> tuple[float, tuple[float, float]]:
+    """Scale `zoom` by `factor` keeping the world point under canvas `(cx, cy)` fixed."""
+    rects = list(rects)
+    bounds = _world_bounds(rects)
+    if not bounds or width <= 2 * pad or height <= 2 * pad:
+        return 1.0, (0.0, 0.0)
+    s_old, dx_old, dy_old = view_transform(rects, width, height, pad, zoom, pan)
+    wx = (cx - dx_old) / s_old
+    wy = (cy - dy_old) / s_old
+    new_zoom = max(1.0, min(max_zoom, float(zoom) * float(factor)))
+    if new_zoom <= 1.0:
+        return 1.0, (0.0, 0.0)
+    s_new = fit_transform(rects, width, height, pad)[0] * new_zoom
+    _l, _t, _rr, _b, _w, _h, wcx, wcy = bounds
+    raw_pan = (wx - wcx - (cx - width / 2) / s_new, wy - wcy - (cy - height / 2) / s_new)
+    return new_zoom, clamp_pan(rects, width, height, pad, new_zoom, raw_pan)
+
+
+def pan_by(rects, width: float, height: float, pad: float, zoom: float,
+           pan: tuple[float, float], delta_cx: float, delta_cy: float) -> tuple[float, float]:
+    """Shift `pan` by a canvas-pixel drag `(delta_cx, delta_cy)`, clamped to the layout."""
+    rects = list(rects)
+    s = view_transform(rects, width, height, pad, zoom, pan)[0]
+    if s <= 0 or zoom <= 1.0:
+        return 0.0, 0.0
+    return clamp_pan(rects, width, height, pad, zoom, (pan[0] - delta_cx / s, pan[1] - delta_cy / s))
 
 
 def to_canvas(rect, tf) -> tuple[float, float, float, float]:

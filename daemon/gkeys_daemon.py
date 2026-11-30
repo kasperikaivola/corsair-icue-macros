@@ -9,10 +9,13 @@ localhost HTTP API:
 
     POST /led    {"key": "G10", "state": "running"}            -> set one key
                  {"key": 10, "state": "failed", "color": [255, 0, 128]}
+                 {"key": 10, "preview": [255, 0, 128]}    -> show a color for a few
+                 {"key": 10, "preview": null}                seconds / stop showing it
     POST /clear                                                -> all keys idle
     POST /arrange {"dry_run": false}                           -> tidy windows (arranger.py)
     POST /reload                                               -> re-read config.json
     POST /macro {"key": "G1"}                                  -> run a key's action
+    POST /quit                                                 -> shut the daemon down
     GET  /state                                                -> current states
     GET  /health                                               -> session info
 
@@ -22,14 +25,22 @@ States: idle | running | success | failed | active  (see README.md)
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import logging
 import math
+import os
 import queue
+import socket
+import subprocess
+import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from cuesdk import (
@@ -45,14 +56,17 @@ from cuesdk import (
     CueSdk,
 )
 
+import app_paths
 import arranger
+import autostart
 import macros
+import volume
 
 log = logging.getLogger("gkeys")
 
-HERE = Path(__file__).resolve().parent
 STATES = ("idle", "running", "success", "failed", "active")
 MAX_GKEY = 20  # SDK defines G1..G20; the original K95 RGB has 18
+PREVIEW_S = 10.0  # a color preview ends by itself unless it is sent again
 
 
 def gkey_luid(n: int) -> int:
@@ -83,6 +97,7 @@ class Lights:
         self.lock = threading.Lock()
         self.keys: dict[int, KeyState] = {}
         self.base: dict[int, tuple[int, int, int]] = {}  # resting colors
+        self.previews: dict[int, tuple[tuple[int, ...], float]] = {}  # color, expiry
         self._touched: set[int] = set()  # keys to keep sending, so they can be handed back
         self._apply_base(cfg)
         self.device_id: str | None = None
@@ -199,7 +214,7 @@ class Lights:
 
     def _apply_base(self, cfg: dict) -> None:
         self.base = {parse_key(n): tuple(k["color"])
-                     for n, k in cfg.get("keys", {}).items() if k.get("color")}
+                     for n, k in cfg.get("keys", {}).items() if k.get("color") is not None}
         self._touched |= self.base.keys()
 
     def reconfigure(self, cfg: dict) -> None:
@@ -216,6 +231,16 @@ class Lights:
                 state, time.monotonic(), tuple(color) if color else None
             )
         log.info("G%d -> %s", n, state)
+
+    def set_preview(self, n: int, color) -> None:
+        """Show `color` on a key over whatever it is doing; None ends it. The key's
+        state carries on underneath."""
+        with self.lock:
+            if color is None:
+                self.previews.pop(n, None)
+            else:
+                self.previews[n] = (tuple(color), time.monotonic() + PREVIEW_S)
+            self._touched.add(n)
 
     def flash(self, key, state: str) -> None:
         try:
@@ -241,8 +266,12 @@ class Lights:
 
     def _color_for(self, n: int, ks: KeyState, now: float):
         """Return (r, g, b, a) for a key. a=0 hands the key back to iCUE."""
+        if preview := self.previews.get(n):
+            if now < preview[1]:
+                return (*preview[0], 255)
+            del self.previews[n]
         rest = self.base.get(n)
-        resting = (*rest, 255) if rest else (0, 0, 0, 0)
+        resting = (*rest, 255) if rest is not None else (0, 0, 0, 0)
         c = self.cfg
         elapsed = now - ks.since
         base = ks.color or tuple(c["colors"].get(ks.state, (0, 0, 0)))
@@ -262,7 +291,7 @@ class Lights:
             if t >= 1:
                 ks.state = "idle"  # fade finished; caller holds the lock
                 return resting
-            if rest:
+            if rest is not None:
                 return (*(int(b + (q - b) * t) for b, q in zip(base, rest)), 255)
             return (*base, int(255 * (1 - t)))
 
@@ -314,11 +343,11 @@ class Arrange:
         self.cfg, self.lights = cfg, lights
         self.lock = threading.Lock()
 
-    def __call__(self, dry_run: bool = False) -> dict:
+    def __call__(self, dry_run: bool = False, preset: str | None = None) -> dict:
         if not self.lock.acquire(blocking=False):
             return {"error": "already arranging"}
         try:
-            result = arranger.arrange(self.cfg, dry_run)
+            result = arranger.arrange(self.cfg, dry_run, preset=preset)
         except Exception as e:  # noqa: BLE001 - e.g. FancyZones files missing
             log.exception("arrange failed")
             result = {"error": str(e)}
@@ -341,12 +370,14 @@ class App:
         self.lights = Lights(cfg)
         self.arrange = Arrange(cfg.get("arrange", {}), self.lights)
         self.hotkeys = macros.Hotkeys(self.on_hotkey)
+        self.wheel = volume.VolumeWheel()
         self._reload_lock = threading.Lock()
 
     def start(self) -> None:
         self.lights.start()
         self.hotkeys.start()
         self.apply_hotkeys()
+        self.wheel.start(self.cfg.get("volume_wheel"))
         threading.Thread(target=self._press_loop, name="presses", daemon=True).start()
 
     def _press_loop(self) -> None:
@@ -358,6 +389,7 @@ class App:
                 threading.Thread(target=self.on_hotkey, args=(f"G{n}",), daemon=True).start()
 
     def stop(self) -> None:
+        self.wheel.stop()
         self.hotkeys.stop()
         self.lights.stop()
 
@@ -375,8 +407,11 @@ class App:
             for name in ("host", "port"):
                 if cfg.get(name) != self.cfg.get(name):
                     warnings.append(f"{name} changes need a daemon restart")
-            self.cfg = cfg
+            old, self.cfg = self.cfg, cfg
             self.lights.reconfigure(cfg)
+            # reopening the port forgets GLM's level, so only do it for a real change
+            if cfg.get("volume_wheel") != old.get("volume_wheel"):
+                self.wheel.configure(cfg.get("volume_wheel"))
             self.arrange.cfg = cfg.get("arrange", {})
             warnings += self.apply_hotkeys()
             log.info("Config reloaded")
@@ -437,18 +472,33 @@ def make_handler(app: App):
                     "device": lights.device_model,
                     "gkeys": sorted(lights.available),
                     "macro_keys": lights.macro_keys,
+                    "volume_wheel": app.wheel.active,
+                    "elevated": is_elevated(),
                 })
             self._send(404, {"error": "not found"})
 
         def do_POST(self):
             try:
                 # A web page could POST here; browsers always add Origin, our clients don't.
-                if self.path in ("/macro", "/reload", "/arrange") and self.headers.get("origin"):
+                guarded = ("/macro", "/reload", "/arrange", "/quit")
+                if self.path in guarded and self.headers.get("origin"):
                     return self._send(403, {"error": "not allowed from a browser"})
                 length = int(self.headers.get("content-length") or 0)
                 body = json.loads(self.rfile.read(length) or b"{}")
+                if self.path == "/quit":
+                    log.info("Quit requested")
+                    self._send(200, {"ok": True})
+                    self.server.shutdown()  # fine here: not the serve_forever thread
+                    return None
                 if self.path == "/led":
-                    lights.set_state(parse_key(body["key"]), body["state"], body.get("color"))
+                    n = parse_key(body["key"])
+                    if "preview" in body:
+                        color = body["preview"]
+                        if color is not None and not macros.is_color(color):
+                            raise ValueError("preview must be [r, g, b] or null")
+                        lights.set_preview(n, color)
+                    else:
+                        lights.set_state(n, body["state"], body.get("color"))
                     return self._send(200, {"ok": True})
                 if self.path == "/reload":
                     return self._send(200, app.reload())
@@ -458,7 +508,10 @@ def make_handler(app: App):
                         raise ValueError(f"{name} has no action here")
                     return self._send(200, {"ok": True})
                 if self.path == "/arrange":
-                    result = arrange(bool(body.get("dry_run")))
+                    preset = body.get("preset")
+                    if preset is not None and not isinstance(preset, str):
+                        raise ValueError("preset must be text")
+                    result = arrange(bool(body.get("dry_run")), preset=preset or None)
                     return self._send(500 if "error" in result else 200, result)
                 if self.path == "/clear":
                     lights.clear()
@@ -473,6 +526,42 @@ def make_handler(app: App):
     return Handler
 
 
+class Server(ThreadingHTTPServer):
+    # On Windows SO_REUSEADDR would let a second daemon share the port; refuse instead.
+    allow_reuse_address = False
+
+
+def stop_running(config: Path) -> bool:
+    """Ask the daemon on the configured port to quit and wait for it. True if none
+    is left listening."""
+    host, port = "127.0.0.1", 47800
+    try:
+        cfg = json.loads(config.read_text(encoding="utf-8"))
+        host, port = cfg.get("host", host), int(cfg.get("port", port))
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass  # an unreadable config must not keep the daemon from being stopped
+    if host == "0.0.0.0":
+        host = "127.0.0.1"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(f"http://{host}:{port}/quit", data=b"{}", method="POST")
+    try:
+        opener.open(request, timeout=5).close()
+    except urllib.error.HTTPError as e:
+        e.close()
+        log.error("Whatever listens on port %d refused to quit (HTTP %d)", port, e.code)
+        return False
+    except OSError:
+        return True  # nothing is listening
+    for _ in range(50):
+        try:
+            socket.create_connection((host, port), 0.2).close()
+        except OSError:
+            return True
+        time.sleep(0.1)
+    log.error("The daemon on port %d did not stop", port)
+    return False
+
+
 def run_demo(lights: Lights) -> None:
     """Walk every state across G1..G18 so you can eyeball the effects."""
     seq = ["running", "success", "failed", "active", "idle"]
@@ -484,35 +573,80 @@ def run_demo(lights: Lights) -> None:
     lights.clear()
 
 
+def is_elevated() -> bool:
+    """True when running with an elevated (Administrator) token."""
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _relaunch_as_admin(argv: list[str], show_console: bool) -> bool:
+    """Start an elevated copy of the daemon with UAC; True if the launch succeeded."""
+    args = [*argv, "--no-elevate"]
+    if not app_paths.FROZEN:
+        args = [str(Path(__file__).resolve()), *args]
+    res = ctypes.windll.shell32.ShellExecuteW(
+        None, "runas", sys.executable, subprocess.list2cmdline(args), None,
+        1 if show_console else 0,
+    )
+    return res > 32
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--config", default=str(HERE / "config.json"))
+    ap.add_argument("--config", help="default: config.json next to this file; "
+                                     "installed: in %%APPDATA%%\\G-Key Lights")
     ap.add_argument("--demo", action="store_true", help="cycle all states on G1..G18 and exit")
-    ap.add_argument("--log-file", help="also log to this file (useful with pythonw)")
+    ap.add_argument("--check", action="store_true",
+                    help="load the config and the iCUE SDK, then exit without connecting")
+    ap.add_argument("--stop", action="store_true", help="stop the running daemon, then exit")
+    ap.add_argument("--replace", action="store_true",
+                    help="stop the running daemon first, then run")
+    ap.add_argument("--autostart", choices=("on", "off"),
+                    help="turn 'Start with Windows' on or off, then exit")
+    ap.add_argument("--no-elevate", action="store_true",
+                    help="do not prompt for elevation even if run_as_admin is set")
+    ap.add_argument("--log-file", help="also log to this file (the installed exe always logs)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
+    log_file = args.log_file or (app_paths.log_path() if app_paths.FROZEN else None)
     handlers: list[logging.Handler] = []
-    if args.log_file:
-        handlers.append(logging.FileHandler(args.log_file, encoding="utf-8"))
-    try:
-        import sys
-        if sys.stderr:  # None under pythonw
-            handlers.append(logging.StreamHandler())
-    except Exception:  # noqa: BLE001
-        pass
+    if log_file:
+        Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(RotatingFileHandler(log_file, maxBytes=1_000_000, backupCount=1,
+                                            encoding="utf-8"))
+    if sys.stderr:  # None under pythonw and in the windowed exe
+        handlers.append(logging.StreamHandler())
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)-7s %(message)s",
         handlers=handlers or [logging.NullHandler()],
     )
 
-    path = Path(args.config)
+    if args.autostart:
+        try:
+            autostart.Autostart().set(args.autostart == "on")
+        except OSError as e:
+            log.error("Start with Windows: %s", e)
+            raise SystemExit(1) from e
+        log.info("Start with Windows: %s", args.autostart)
+        return
+
     try:
+        path = Path(args.config) if args.config else app_paths.config_path()
+        if args.stop:
+            raise SystemExit(0 if stop_running(path) else 1)
         cfg = load_config(path)
     except (OSError, ValueError) as e:
-        log.error("%s: %s", path, e)
+        log.error("%s: %s", args.config or "config.json", e)
         raise SystemExit(1) from e
+
+    if args.check:
+        CueSdk()  # loads the SDK DLL; no connection is made
+        log.info("Check passed: %s and the iCUE SDK load", path)
+        return
 
     if args.demo:
         lights = Lights(cfg)
@@ -522,9 +656,26 @@ def main() -> None:
         lights.stop()
         return
 
+    if cfg.get("run_as_admin") and not args.no_elevate and not is_elevated():
+        if _relaunch_as_admin(sys.argv[1:], bool(args.verbose or sys.stderr)):
+            return
+        log.warning("Elevation was not granted; continuing without admin rights")
+
+    if args.replace:
+        stop_running(path)
+
     app = App(path, cfg)
     addr = (cfg.get("host", "127.0.0.1"), int(cfg.get("port", 47800)))
-    server = ThreadingHTTPServer(addr, make_handler(app))
+    try:
+        server = Server(addr, make_handler(app))
+    except OSError as e:
+        log.error("Can't listen on %s:%d (%s). Is the daemon already running?", *addr, e)
+        raise SystemExit(1) from e
+    if app_paths.FROZEN:
+        # Programs started by macros must not inherit the exe's DLL folder, and
+        # must not keep the install folder busy as their working directory.
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
+        os.chdir(Path.home())
     app.start()
     log.info("Listening on http://%s:%d", *addr)
     try:

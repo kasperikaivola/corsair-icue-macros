@@ -20,17 +20,20 @@ function Get-DaemonProcess {
     })
 }
 
+$python = Join-Path $venv 'Scripts\python.exe'
 $running = Get-DaemonProcess
 if ($running) {
     Write-Host 'Stopping running daemon...'
-    $running | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $python) {
+        & $python $script --stop | Out-Null
+    }
+    Get-DaemonProcess | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     for ($i = 0; $i -lt 20 -and (Get-DaemonProcess); $i++) { Start-Sleep -Milliseconds 250 }
 } elseif ($Stop) {
     Write-Host 'Daemon is not running.'
 }
 if ($Stop) { exit 0 }
 
-$python = Join-Path $venv 'Scripts\python.exe'
 $stamp  = Join-Path $venv 'requirements.installed.txt'
 $reqs   = Join-Path $daemon 'requirements.txt'
 if (-not (Test-Path $python)) {
@@ -56,11 +59,18 @@ if ($Console) {
     exit $LASTEXITCODE
 }
 
-$p = Start-Process -FilePath (Join-Path $venv 'Scripts\pythonw.exe') -WorkingDirectory $daemon -PassThru `
-    -ArgumentList "`"$script`"", '--log-file', "`"$logFile`""
+$runAdmin = $cfg.run_as_admin -eq $true
+$startArgs = @{
+    FilePath = (Join-Path $venv 'Scripts\pythonw.exe')
+    WorkingDirectory = $daemon
+    PassThru = $true
+    ArgumentList = @("`"$script`"", '--log-file', "`"$logFile`"")
+}
+if ($runAdmin) { $startArgs['Verb'] = 'RunAs' }
+$p = Start-Process @startArgs
 
 $health = $null
-for ($i = 0; $i -lt 40 -and -not $p.HasExited; $i++) {
+for ($i = 0; $i -lt 40 -and ($runAdmin -or -not $p.HasExited); $i++) {
     Start-Sleep -Milliseconds 250
     try { $health = Invoke-RestMethod "$url/health" -TimeoutSec 2 } catch { continue }
     if ($health.connected) { break }

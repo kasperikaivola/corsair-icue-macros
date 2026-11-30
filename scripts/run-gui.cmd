@@ -11,4 +11,18 @@ if not exist "%PYW%" (
   pause
   exit /b 1
 )
+rem requirements.txt changed since the last install (for example after an update)?
+set "REQS=%ROOT%\daemon\requirements.txt"
+set "STAMP=%ROOT%\daemon\.venv\requirements.installed.txt"
+fc /b "%REQS%" "%STAMP%" >nul 2>&1
+if errorlevel 1 (
+  echo Installing Python requirements...
+  "%ROOT%\daemon\.venv\Scripts\python.exe" -m pip install --quiet --disable-pip-version-check -r "%REQS%"
+  if errorlevel 1 (
+    echo pip install failed.
+    pause
+    exit /b 1
+  )
+  copy /y "%REQS%" "%STAMP%" >nul
+)
 start "" "%PYW%" "%ROOT%\daemon\gui.py" %*

@@ -8,7 +8,32 @@ task runs, then turns green or red depending on the result.
 - `scripts/` – install the extension and run the daemon.
 - `examples/` – keybindings, tasks and settings to copy into VS Code.
 
-## Setup
+## Installer
+
+```
+scripts\build-installer.cmd -InstallInno    # first time: also installs Inno Setup
+scripts\build-installer.cmd                 # -> dist\gkeys-lights-setup-<VERSION>.exe
+```
+Needs Python 3.14 and Node.js to build; the installed app needs neither. The
+installer is per user (no admin rights) and offers **Start G-Key Lights with
+Windows** and installing the VS Code extension. Enable the SDK in iCUE as below.
+
+- The installed config is `%APPDATA%\G-Key Lights\config.json`, created from
+  `daemon\config.json` as it was at build time. Updates and uninstalling keep it.
+- The log is `%LOCALAPPDATA%\G-Key Lights\gkeys.log`.
+- The Start menu has the editor and shortcuts to start and stop the daemon.
+- Uninstalling leaves the VS Code extension installed.
+- The version comes from `VERSION`. The installer isn't signed, so Windows may
+  warn about it on another PC.
+
+## Start with Windows
+
+Tick **Start with Windows** at the bottom of the editor (or in the installer). It
+applies at once and starts the daemon at sign-in: the installed one, or the one
+in this folder when the editor runs from source. Task Manager's Startup tab shows
+and can disable it. If you made a `shell:startup` shortcut earlier, delete it.
+
+## Setup from source
 
 1. **iCUE:** Settings → enable **SDK**.
 2. **Daemon**
@@ -17,7 +42,7 @@ task runs, then turns green or red depending on the result.
    scripts\run-daemon.cmd -Console   # run in this window with verbose logging
    scripts\run-daemon.cmd -Stop
    ```
-   To start at login, put a shortcut to `scripts\run-daemon.cmd` in `shell:startup`.
+   To start at login, tick **Start with Windows** in the editor.
    To check what your keyboard supports, run `daemon\.venv\Scripts\python daemon\spike_test.py`.
 3. **Extension**
    ```
@@ -29,7 +54,18 @@ task runs, then turns green or red depending on the result.
    keybindings and `examples/tasks.json` into a project's `.vscode/`.
 
 **Editor:** `scripts/run-gui.cmd` edits key colors, actions, status effects and which
-program belongs in each FancyZones tile. Saving applies to the running daemon.
+program belongs in each FancyZones tile. It uses Qt (PySide6, installed with the other
+requirements).
+
+- Changes save by themselves and apply to the running daemon. **Undo** (Ctrl+Z) steps
+  back. Something unfinished, such as an action without its target, is marked and not
+  saved until it is complete.
+- While you choose a color, the key on the keyboard and in the window follow it.
+- Drag a key onto another to swap their settings. VS Code keybindings and tasks name
+  keys (`"key": "G10"`), so update those if you move a key with task lights.
+- Action **Snap the active window to the grid** presses Win+Left/Right/Up/Down. With
+  FancyZones' *Override Windows Snap* on, that moves the window between tiles (Up and
+  Down also need *move windows based on position*).
 
 Nothing needs to be bound in iCUE. Each key's resting color, action and per-app
 actions are under `keys` in `daemon/config.json`; while the daemon runs, it handles the
@@ -46,6 +82,11 @@ G-keys that have an action. `trigger` is an optional extra keyboard shortcut.
 | active | solid cyan | debug session running |
 
 Colors and timings: `daemon/config.json`.
+
+## Volume wheel
+
+The wheel sends MIDI to Genelec GLM instead of changing Windows volume
+(`volume_wheel` in `daemon/config.json`; set `enabled` to `false` to turn it off).
 
 ## Tidy windows
 

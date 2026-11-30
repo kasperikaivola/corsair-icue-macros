@@ -225,6 +225,22 @@ class EditTests(TempConfig):
         self.assertNotIn("G5", d.data["keys"])
         self.assertFalse(d.dirty)
 
+    def test_clear_key_removes_existing_and_is_undoable(self):
+        d = self.doc()
+        self.assertFalse(d.is_key_clear("G10"))
+        self.assertTrue(d.is_key_clear("G2"))
+        self.assertTrue(d.clear_key("G10"))
+        self.assertEqual(d.data["keys"]["G10"], {"color": [0, 0, 0]})
+        self.assertTrue(d.is_key_clear("G10"))
+        self.assertFalse(d.clear_key("G10"))
+        d.save()
+        self.assertEqual(self.read()["keys"]["G10"], {"color": [0, 0, 0]})
+        self.assertTrue(d.undo())
+        self.assertEqual(d.data["keys"]["G10"], SAMPLE["keys"]["G10"])
+        self.assertFalse(d.is_key_clear("G10"))
+        with self.assertRaises(KeyError):
+            d.clear_key("G99")
+
     def test_unknown_fields_and_order_preserved(self):
         d = self.doc()
         d.update_key("G1", label="Layouts")
@@ -815,6 +831,47 @@ class SlotTests(TempConfig):
         with self.assertRaises(gm.ConflictError):
             d.save()
 
+    def test_presets_crud_slots_and_key_references(self):
+        d = self.doc()
+        self.assertEqual(d.list_presets(), ["Default"])
+        d.set_slot(self.M, self.L, 0, "default.exe")
+        self.assertEqual(d.create_preset("Coding", copy_from="Default"), "Coding")
+        self.assertEqual(d.list_presets(), ["Default", "Coding"])
+        self.assertEqual(d.get_slot(self.M, self.L, 0, "Coding"), "default.exe")
+        d.set_slot(self.M, self.L, 0, "coding.exe", "Coding")
+        self.assertEqual(d.get_slot(self.M, self.L, 0, "Default"), "default.exe")
+        self.assertEqual(d.get_slot(self.M, self.L, 0, "Coding"), "coding.exe")
+        # clearing the last slot of a named preset keeps the preset itself
+        self.assertTrue(d.set_slot(self.M, self.L, 0, None, "Coding"))
+        self.assertIn("Coding", d.data["arrange"]["presets"])
+        self.assertEqual(d.get_slots(self.M, self.L, "Coding"), {})
+
+        # monitor layout override in a preset
+        self.assertTrue(d.set_preset_layout(self.M, "{other}", "Coding"))
+        self.assertEqual(d.get_preset_layout(self.M, "Coding"), "{other}")
+        self.assertIn("coding.exe", d.configured_programs() + ["coding.exe"])
+
+        # action referencing preset, rename updates action, delete resets action
+        d.set_action("G2", None, {"type": "arrange", "preset": "Coding"})
+        self.assertEqual(gm.action_summary(d.get_action("G2")), "tidy (Coding)")
+        self.assertEqual(d.preset_users("Coding"), ["G2"])
+        self.assertEqual(d.validate(), [])
+
+        self.assertEqual(d.rename_preset("Coding", "Work"), "Work")
+        self.assertEqual(d.get_action("G2"), {"type": "arrange", "preset": "Work"})
+        self.assertEqual(d.get_preset_layout(self.M, "Work"), "{other}")
+
+        with self.assertRaises(ValueError):
+            d.create_preset("default")
+        with self.assertRaises(ValueError):
+            d.create_preset("WORK")
+
+        self.assertTrue(d.delete_preset("Work", reset_keys=True))
+        self.assertEqual(d.list_presets(), ["Default"])
+        self.assertEqual(d.get_action("G2"), {"type": "arrange"})
+        self.assertNotIn("presets", d.data["arrange"])
+        self.assertEqual(d.validate(), [])
+
 
 class GeometryTests(unittest.TestCase):
     def test_fit_two_monitors_negative_coordinates(self):
@@ -882,6 +939,32 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(gm.fit_text("abc", 0), "")
         self.assertEqual(gm.fit_text("abc", -3), "")
 
+    def test_view_zoom_and_pan(self):
+        rects = [(-1920, 0, 0, 1080), (0, 0, 2560, 1440)]
+        self.assertEqual(gm.view_transform(rects, 900, 400, 12.0), gm.fit_transform(rects, 900, 400, 12.0))
+        # zooming around (cx, cy) keeps the world point under the cursor fixed
+        cx, cy = 220.0, 160.0
+        tf0 = gm.view_transform(rects, 900, 400, 12.0, 1.0, (0.0, 0.0))
+        wx = (cx - tf0[1]) / tf0[0]
+        wy = (cy - tf0[2]) / tf0[0]
+        zoom, pan = gm.zoom_at(rects, 900, 400, 12.0, 1.0, (0.0, 0.0), cx, cy, 2.5)
+        self.assertAlmostEqual(zoom, 2.5)
+        tf1 = gm.view_transform(rects, 900, 400, 12.0, zoom, pan)
+        self.assertAlmostEqual(wx * tf1[0] + tf1[1], cx, places=5)
+        self.assertAlmostEqual(wy * tf1[0] + tf1[2], cy, places=5)
+        # dragging right moves the canvas image right and stays clamped to the layout
+        pan2 = gm.pan_by(rects, 900, 400, 12.0, zoom, pan, 60.0, 0.0)
+        tf2 = gm.view_transform(rects, 900, 400, 12.0, zoom, pan2)
+        self.assertGreater(tf2[1], tf1[1])
+        pan_far = gm.pan_by(rects, 900, 400, 12.0, zoom, pan, 1e6, 1e6)
+        self.assertEqual(pan_far, gm.clamp_pan(rects, 900, 400, 12.0, zoom, (-1e6, -1e6)))
+        # zooming back out resets pan to origin and clamps at 1.0
+        zoom_out, pan_out = gm.zoom_at(rects, 900, 400, 12.0, zoom, pan2, cx, cy, 0.1)
+        self.assertEqual((zoom_out, pan_out), (1.0, (0.0, 0.0)))
+        # max zoom clamp
+        zoom_hi, _ = gm.zoom_at(rects, 900, 400, 12.0, 8.0, (0.0, 0.0), cx, cy, 10.0, max_zoom=16.0)
+        self.assertEqual(zoom_hi, 16.0)
+
 
 class SnapshotTests(unittest.TestCase):
     GOOD = {"monitors": [{"name": "DEL4080", "title": "DELL", "rect": [-1920, 0, 0, 1080],
@@ -894,6 +977,20 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(s.programs, ["a.exe", "b.exe"])
         self.assertEqual(s.monitors[0]["zones"], [[-1920.0, 0.0, -960.0, 1040.0]])
         self.assertTrue(gm.monitor_editable(s.monitors[0]))
+        self.assertEqual(gm.resolve_monitor_layout(s.monitors[0], None)[1], "{a}")
+
+    def test_layout_options_override(self):
+        raw = {
+            "monitors": [{
+                **self.GOOD["monitors"][0],
+                "layout_options": [{"id": "{b}", "name": "Alt", "zones": [[-1920, 0, 0, 1040]]}],
+            }],
+            "programs": [],
+        }
+        s = gm.parse_snapshot(raw)
+        self.assertEqual(gm.resolve_monitor_layout(s.monitors[0], "{b}"),
+                         ("Alt", "{b}", [[-1920.0, 0.0, 0.0, 1040.0]]))
+        self.assertEqual(gm.resolve_monitor_layout(s.monitors[0], "{missing}")[1], "{a}")
 
     def test_editable_rules(self):
         base = gm.parse_snapshot(self.GOOD).monitors[0]
@@ -935,9 +1032,128 @@ class ArrangeClientTests(unittest.TestCase):
         c = gm.DaemonClient("127.0.0.1", srv.port, timeout=0.2)
         self.assertEqual(c.arrange(True).data["actions"], ["a -> zone 1"])
         self.assertTrue(c.arrange().ok)
+        self.assertTrue(c.arrange(False, preset="Coding").ok)
+        self.assertTrue(c.arrange(True, preset="Default").ok)
         self.assertEqual(srv.requests[0][2], {"dry_run": True})
         self.assertEqual(srv.requests[1][2], {})
+        self.assertEqual(srv.requests[2][2], {"preset": "Coding"})
+        self.assertEqual(srv.requests[3][2], {"dry_run": True})
         self.assertNotIn("Origin", srv.requests[0][3])
+
+
+class UndoTests(TempConfig):
+    def test_steps_back_through_saves(self):
+        d = self.doc()
+        self.assertFalse(d.can_undo)
+        self.assertFalse(d.undo())
+        for label in ("one", "two"):
+            d.update_key("G1", label=label)
+            d.save()
+        self.assertTrue(d.undo())
+        d.save(record=False)
+        self.assertEqual(self.read()["keys"]["G1"]["label"], "one")
+        self.assertTrue(d.undo())
+        d.save(record=False)
+        self.assertEqual(self.read(), SAMPLE)
+        self.assertFalse(d.can_undo)
+
+    def test_unsaved_edits_go_first(self):
+        d = self.doc()
+        d.update_key("G1", label="saved")
+        d.save()
+        d.update_key("G1", label="not yet")
+        self.assertTrue(d.undo())
+        self.assertFalse(d.dirty)
+        self.assertEqual(d.get_key("G1")["label"], "saved")
+        self.assertTrue(d.can_undo)
+
+    def test_rereading_the_file_forgets_history(self):
+        d = self.doc()
+        d.update_key("G1", label="x")
+        d.save()
+        d.revert()
+        self.assertFalse(d.can_undo)
+
+    def test_history_is_limited(self):
+        d = self.doc()
+        for i in range(gm.UNDO_STEPS + 5):
+            d.update_key("G1", label=f"n{i}")
+            d.save()
+        self.assertEqual(len(d._history), gm.UNDO_STEPS)
+
+
+class SwapTests(TempConfig):
+    def test_everything_moves_including_unknown_fields_and_the_tidy_led(self):
+        d = self.doc()
+        one, ten = d.get_key("G1"), d.get_key("G10")
+        self.assertTrue(d.swap_keys("G1", "G10"))
+        self.assertEqual(d.get_key("G1"), ten)
+        self.assertEqual(d.get_key("G10"), one)
+        self.assertEqual(d.data["arrange"]["led_key"], "G10")
+        self.assertEqual(d.validate(), [])
+        d.swap_keys("G10", "G1")
+        self.assertFalse(d.dirty)
+
+    def test_onto_a_key_with_no_settings(self):
+        d = self.doc()
+        ten = d.get_key("G10")
+        self.assertTrue(d.swap_keys("G10", "G3"))
+        self.assertEqual(list(d.data["keys"]), ["G1", "G3"])
+        self.assertEqual(d.get_key("G3"), ten)
+        self.assertEqual(d.data["arrange"]["led_key"], "G1")
+
+    def test_nothing_to_do(self):
+        d = self.doc()
+        self.assertFalse(d.swap_keys("G1", "G1"))
+        self.assertFalse(d.swap_keys("G2", "G3"))
+        self.assertFalse(d.dirty)
+        with self.assertRaises(KeyError):
+            d.swap_keys("G1", "G19")
+
+
+class SnapActionTests(TempConfig):
+    def test_every_direction_is_valid_and_kept(self):
+        d = self.doc()
+        for direction in ("left", "right", "up", "down"):
+            action = {"type": "snap", "direction": direction}
+            d.set_action("G2", None, action)
+            self.assertEqual(d.get_action("G2"), action)
+            self.assertEqual(d.validate(), [])
+            self.assertEqual(gm.action_summary(action), f"snap {direction}")
+            self.assertIn(direction, gm.SNAP_LABELS)
+
+    def test_direction_is_required(self):
+        d = self.doc()
+        for action in ({"type": "snap"}, {"type": "snap", "direction": "north"}):
+            d.set_action("G2", None, action)
+            self.assertTrue(any(p.startswith("G2:") for p in d.validate()), action)
+
+
+class PowerToysAndAdminTests(TempConfig):
+    def test_powertoys_actions_validate_and_summarize(self):
+        d = self.doc()
+        for tid, label, _kind, _target in gm.POWERTOYS_TOOLS:
+            action = {"type": "powertoys", "tool": tid}
+            d.set_action("G2", None, action)
+            self.assertEqual(d.get_action("G2"), action)
+            self.assertEqual(d.validate(), [])
+            self.assertEqual(gm.action_summary(action), label)
+        for bad in ({"type": "powertoys"}, {"type": "powertoys", "tool": "nope"}):
+            d.set_action("G2", None, bad)
+            self.assertTrue(any(p.startswith("G2:") for p in d.validate()), bad)
+
+    def test_run_as_admin_setting_and_health(self):
+        d = self.doc()
+        self.assertFalse(d.get_setting("run_as_admin"))
+        self.assertTrue(d.set_setting("run_as_admin", True))
+        self.assertEqual(d.validate(), [])
+        d.data["run_as_admin"] = "yes"
+        self.assertTrue(any("run_as_admin" in p for p in d.validate()))
+        level, text = gm.describe_health(
+            gm.Reply(True, 200, {"connected": True, "device": "K95",
+                                 "macro_keys": True, "elevated": True}))
+        self.assertEqual(level, "ok")
+        self.assertIn("(admin)", text)
 
 
 class RealConfigIsReadOnlyHere(unittest.TestCase):

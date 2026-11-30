@@ -90,6 +90,17 @@ class DISPLAY_DEVICEW(ctypes.Structure):
     ]
 
 
+class WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [
+        ("length", wt.UINT),
+        ("flags", wt.UINT),
+        ("showCmd", wt.UINT),
+        ("ptMinPosition", wt.POINT),
+        ("ptMaxPosition", wt.POINT),
+        ("rcNormalPosition", wt.RECT),
+    ]
+
+
 def _sig(fn, restype, *argtypes):
     fn.restype, fn.argtypes = restype, list(argtypes)
 
@@ -99,7 +110,9 @@ _sig(user32.EnumDisplayMonitors, wt.BOOL, wt.HDC, ctypes.c_void_p, MONITORENUMPR
 _sig(user32.GetMonitorInfoW, wt.BOOL, wt.HMONITOR, ctypes.c_void_p)
 _sig(user32.EnumDisplayDevicesW, wt.BOOL, wt.LPCWSTR, wt.DWORD, ctypes.c_void_p, wt.DWORD)
 _sig(user32.MonitorFromWindow, wt.HMONITOR, wt.HWND, wt.DWORD)
+_sig(user32.MonitorFromRect, wt.HMONITOR, ctypes.POINTER(wt.RECT), wt.DWORD)
 _sig(user32.GetForegroundWindow, wt.HWND)
+_sig(user32.SetForegroundWindow, wt.BOOL, wt.HWND)
 _sig(user32.IsWindowVisible, wt.BOOL, wt.HWND)
 _sig(user32.IsIconic, wt.BOOL, wt.HWND)
 _sig(user32.IsZoomed, wt.BOOL, wt.HWND)
@@ -110,6 +123,7 @@ _sig(user32.GetWindowTextLengthW, ctypes.c_int, wt.HWND)
 _sig(user32.GetWindowTextW, ctypes.c_int, wt.HWND, wt.LPWSTR, ctypes.c_int)
 _sig(user32.GetClassNameW, ctypes.c_int, wt.HWND, wt.LPWSTR, ctypes.c_int)
 _sig(user32.GetWindowRect, wt.BOOL, wt.HWND, ctypes.POINTER(wt.RECT))
+_sig(user32.GetWindowPlacement, wt.BOOL, wt.HWND, ctypes.c_void_p)
 _sig(user32.GetWindowThreadProcessId, wt.DWORD, wt.HWND, ctypes.POINTER(wt.DWORD))
 _sig(user32.SetWindowPos, wt.BOOL, wt.HWND, wt.HWND,
      ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT)
@@ -129,7 +143,7 @@ DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_CLOAKED = 9, 14
 MONITOR_DEFAULTTONEAREST = 2
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER = 0x1, 0x2, 0x4
 SWP_NOACTIVATE, SWP_NOOWNERZORDER = 0x10, 0x200
-SW_MAXIMIZE, SW_SHOWNOACTIVATE = 3, 4
+SW_MAXIMIZE, SW_SHOWNOACTIVATE, SW_RESTORE = 3, 4, 9
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 EDD_GET_DEVICE_INTERFACE_NAME, DISPLAY_DEVICE_ACTIVE = 1, 1
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
@@ -398,6 +412,8 @@ class Win:
     priority: int = 50
     prefer: list[str] = field(default_factory=list)
     prefer_zones: list[int] = field(default_factory=list)
+    active: bool = False
+    minimized: bool = False
     pinned: bool = False
     current: tuple[int, ...] | None = None  # zones it fills now, on .monitor
     visible: bool = False  # within its monitor and not covered by anything
@@ -428,6 +444,51 @@ def _monitor_id(device: str) -> tuple[str, str]:
     return device, ""
 
 
+def resolve_config(cfg: dict, preset: str | None = None) -> dict:
+    """Return the effective arrange config for `preset` (None / '' / 'Default' uses base)."""
+    if not preset or preset == "Default":
+        return cfg
+    presets = cfg.get("presets")
+    if not isinstance(presets, dict) or preset not in presets:
+        raise ValueError(f"unknown layout preset {preset!r}")
+    entry = presets[preset]
+    if not isinstance(entry, dict):
+        raise ValueError(f"layout preset {preset!r} is malformed")
+    merged = {k: v for k, v in cfg.items() if k != "presets"}
+    merged["slots"] = entry.get("slots") or {}
+    for k, v in entry.items():
+        if k != "slots":
+            merged[k] = v
+    return merged
+
+
+def _read_fancyzones() -> tuple[list[dict], list[dict], dict[str, dict]]:
+    applied = json.loads((FZ_DIR / "applied-layouts.json").read_text(encoding="utf-8"))["applied-layouts"]
+    custom_list = json.loads((FZ_DIR / "custom-layouts.json").read_text(encoding="utf-8"))["custom-layouts"]
+    custom = {c["uuid"]: c for c in custom_list}
+    return applied, custom_list, custom
+
+
+def _zones_for_layout(layout_id: str, work: Rect, custom: dict,
+                      spacing: int = 0) -> tuple[str, list[Rect]] | None:
+    if layout_id in custom:
+        c = custom[layout_id]
+        info = c["info"]
+        if c["type"] == "grid":
+            sp = info.get("spacing", 0) if info.get("show-spacing") else 0
+            return c["name"], grid_zones(info, work, sp)
+        if c["type"] == "canvas":
+            return c["name"], canvas_zones(info, work)
+        return None
+    if ":" in layout_id:
+        kind, cnt = layout_id.split(":", 1)
+        if cnt.isdigit():
+            info = _template_info(kind, int(cnt))
+            if info:
+                return kind, grid_zones(info, work, spacing)
+    return None
+
+
 def load_monitors(cfg: dict) -> list[Monitor]:
     mons: list[Monitor] = []
 
@@ -447,13 +508,12 @@ def load_monitors(cfg: dict) -> list[Monitor]:
     for m in mons:
         m.name = m.model if models.count(m.model) == 1 else f"{m.model}#{m.instance}"
 
-    applied = json.loads((FZ_DIR / "applied-layouts.json").read_text(encoding="utf-8"))["applied-layouts"]
-    custom = {c["uuid"]: c for c in
-              json.loads((FZ_DIR / "custom-layouts.json").read_text(encoding="utf-8"))["custom-layouts"]}
+    applied, _custom_list, custom = _read_fancyzones()
     vd = current_virtual_desktop()
 
     fill = cfg.get("fill_order") or [m.name for m in mons]
     mcfg = cfg.get("monitors", {})
+    overrides = cfg.get("layouts") or {}
     ignored = set(cfg.get("ignore_monitors", []))  # wins over fill_order and rules
     for m in mons:
         m.ignored = m.name in ignored or m.model in ignored
@@ -461,29 +521,30 @@ def load_monitors(cfg: dict) -> list[Monitor]:
                  if a["device"]["monitor"] == m.model and a["device"]["monitor-instance"] == m.instance]
         pick = next((a for a in cands if a["device"].get("virtual-desktop") == vd),
                     cands[0] if cands else None)
-        if not pick:
-            log.warning("%s: no FancyZones layout applied", m.name)
-            continue
-        al = pick["applied-layout"]
-        spacing = al.get("spacing", 0) if al.get("show-spacing") else 0
-        if al["type"] == "custom":
-            c = custom.get(al["uuid"])
-            if not c:
+        spacing = 0
+        if pick:
+            al = pick["applied-layout"]
+            spacing = al.get("spacing", 0) if al.get("show-spacing") else 0
+            if al["type"] == "custom":
+                lid = al["uuid"]
+            else:
+                lid = f"{al['type']}:{al.get('zone-count', 0)}"
+            if res := _zones_for_layout(lid, m.work, custom, spacing):
+                m.layout, m.layout_id, m.zones = res[0], lid, res[1]
+            elif al["type"] == "custom":
                 log.warning("%s: custom layout %s not found", m.name, al["uuid"])
-                continue
-            m.layout, m.layout_id = c["name"], al["uuid"]
-            info = c["info"]
-            if c["type"] == "grid":
-                sp = info.get("spacing", 0) if info.get("show-spacing") else 0
-                m.zones = grid_zones(info, m.work, sp)
-            elif c["type"] == "canvas":
-                m.zones = canvas_zones(info, m.work)
+            else:
+                m.layout, m.layout_id = al["type"], lid
         else:
-            m.layout = al["type"]
-            m.layout_id = f"{al['type']}:{al.get('zone-count', 0)}"
-            info = _template_info(al["type"], int(al.get("zone-count", 0)))
-            if info:
-                m.zones = grid_zones(info, m.work, spacing)
+            log.warning("%s: no FancyZones layout applied", m.name)
+
+        ov = overrides.get(m.name) or overrides.get(m.model)
+        if isinstance(ov, str) and ov:
+            if res := _zones_for_layout(ov, m.work, custom, spacing):
+                m.layout, m.layout_id, m.zones = res[0], ov, res[1]
+            else:
+                log.warning("%s: override layout %s not found", m.name, ov)
+
         m.compute_blocks()
         m.managed = not m.ignored and bool(m.zones) and (m.name in fill or m.model in fill)
         m.spans = (mcfg.get(m.name) or mcfg.get(m.model) or {}).get("spans", {})
@@ -519,12 +580,14 @@ def load_windows(monitors: list[Monitor], cfg: dict) -> list[Win]:
     default_prio = int(cfg.get("default_priority", 50))
     own_pid = os.getpid()
     min_visible = float(cfg.get("visible_threshold", 0.97))
+    fg = user32.GetForegroundWindow()
 
     wins = []
     above: list[Rect] = []  # everything higher in z-order that can hide a window
     for z, h in enumerate(hwnds):
-        if not user32.IsWindowVisible(h) or user32.IsIconic(h) or user32.GetWindow(h, GW_OWNER):
+        if not user32.IsWindowVisible(h) or user32.GetWindow(h, GW_OWNER):
             continue
+        minimized = bool(user32.IsIconic(h))
         style = user32.GetWindowLongW(h, GWL_STYLE) & 0xFFFFFFFF
         ex = user32.GetWindowLongW(h, GWL_EXSTYLE) & 0xFFFFFFFF
         if ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT):
@@ -543,26 +606,40 @@ def load_windows(monitors: list[Monitor], cfg: dict) -> list[Win]:
         rule = match_rule(rules, pname, cls, title)
         if rule.get("ignore"):
             continue
-        frame = frame_rect(h)
-        covers = list(above)
-        above.append(frame)
-        mon = by_handle.get(user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST))
+        if minimized:
+            wp = WINDOWPLACEMENT()
+            wp.length = ctypes.sizeof(wp)
+            if user32.GetWindowPlacement(h, ctypes.byref(wp)):
+                frame = _rect(wp.rcNormalPosition)
+                hmon = user32.MonitorFromRect(ctypes.byref(wp.rcNormalPosition), MONITOR_DEFAULTTONEAREST)
+            else:
+                frame = frame_rect(h)
+                hmon = user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
+            covers = []
+        else:
+            frame = frame_rect(h)
+            covers = list(above)
+            above.append(frame)
+            hmon = user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
+        mon = by_handle.get(hmon)
         if mon is None or not (mon.managed or mon.ignored):
             continue  # other monitors' windows are left alone
         if not style & WS_THICKFRAME:
             continue  # can't be resized
-        maximized = bool(user32.IsZoomed(h))
-        if not maximized and not style & WS_CAPTION and close(frame, mon.rect, 2):
+        maximized = False if minimized else bool(user32.IsZoomed(h))
+        if not minimized and not maximized and not style & WS_CAPTION and close(frame, mon.rect, 2):
             continue  # borderless fullscreen (games, video)
         prefer = rule.get("monitor", [])
         w = Win(h, title, cls, pname, z, frame, maximized, mon,
                 priority=int(rule.get("priority", default_prio)),
                 prefer=[prefer] if isinstance(prefer, str) else list(prefer),
-                prefer_zones=list(rule.get("zones", [])))
-        w.visible = (mon.managed and uncovered(frame, covers) >= min_visible
+                prefer_zones=list(rule.get("zones", [])),
+                active=(not minimized and h == fg),
+                minimized=minimized)
+        w.visible = (not minimized and mon.managed and uncovered(frame, covers) >= min_visible
                      and area(intersect(frame, mon.work)) >= min_visible * area(frame))
-        if not mon.managed:
-            pass  # on an ignored monitor: always needs a new place
+        if minimized or not mon.managed:
+            pass  # minimized or on an ignored monitor: always needs a layout slot
         elif maximized:
             w.current = tuple(range(len(mon.zones)))
         else:
@@ -623,7 +700,8 @@ def plan(monitors: list[Monitor], wins: list[Win], cfg: dict) -> None:
         return min(fz, key=lambda i: (math.dist(center(m.zones[i]), c), i))
 
     def order(w: Win) -> list[Monitor]:
-        out = [by_name[n] for n in w.prefer if n in by_name]
+        out = [w.monitor] if w.active and w.monitor.managed else []
+        out += [by_name[n] for n in w.prefer if n in by_name]
         return list(dict.fromkeys(out + fill))
 
     # 0. zones that belong to a program
@@ -663,20 +741,51 @@ def plan(monitors: list[Monitor], wins: list[Win], cfg: dict) -> None:
             unsettled.append(w)
 
     # ... and so do visible windows outside zones, unless they cover a kept one
+    # (the currently active window is always snapped to a tile, not left floating)
     kept = [w.target.mon.placement_rect(w.target.zones) if w.pinned else w.frame
             for w in wins if w.target]
     for w in list(unsettled):
-        if w.visible and not any(overlaps(w.frame, r) for r in kept):
+        if w.visible and not w.active and not any(overlaps(w.frame, r) for r in kept):
             touched = [i for i, r in enumerate(w.monitor.zones) if overlaps(w.frame, r)]
             take(w, w.monitor, touched, keep=True)
             kept.append(w.frame)
             unsettled.remove(w)
 
-    # 2-4. everything else, most important first
-    unsettled.sort(key=lambda w: (-w.priority, w.z))
+    # 2-4. everything else, active window first, then most important
+    unsettled.sort(key=lambda w: (not w.active, -w.priority, w.z))
     for w in unsettled:
         mons = order(w)
         placed = False
+        if w.active and w.monitor.managed:
+            m = w.monitor
+            fz = free(m)
+            if not fz and spanners(m):
+                shrink(m, w)
+                fz = free(m)
+            if fz:
+                take(w, m, [pick(w, m, fz)])
+                placed = True
+            else:
+                on_mon = [h for h in holders() if h.target.mon is m and not h.pinned]
+                if on_mon:
+                    c = center(w.frame)
+                    low = min(on_mon, key=lambda h: (
+                        h.priority, -h.z,
+                        math.dist(center(h.target.mon.placement_rect(h.target.zones)), c)))
+                    p = low.target
+                    release(low)
+                    take(w, p.mon, p.zones, p.maximize)
+                    low.under = w
+                    placed = True
+                else:
+                    pinned_on_mon = [h for h in holders() if h.target.mon is m]
+                    if pinned_on_mon:
+                        c = center(w.frame)
+                        w.under = min(pinned_on_mon, key=lambda h: math.dist(
+                            center(h.target.mon.placement_rect(h.target.zones)), c))
+                        placed = True
+            if placed:
+                continue
         for m in mons:
             fz = free(m)
             if not fz and m in mons[:len(w.prefer)] and spanners(m):
@@ -758,6 +867,8 @@ def move_window(w: Win, rect: Rect, maximize: bool) -> bool:
     if user32.IsHungAppWindow(h):
         log.warning("skip (not responding): %s", w.label())
         return False
+    if w.minimized or user32.IsIconic(h):
+        user32.ShowWindow(h, SW_RESTORE)  # un-minimize before SetWindowPos
     if user32.IsZoomed(h):
         user32.ShowWindow(h, SW_SHOWNOACTIVATE)  # restore first, or SetWindowPos is ignored
     for _ in range(3):  # later passes fix border insets after a DPI change
@@ -784,9 +895,10 @@ def _describe(p: Placement) -> str:
     return f"{p.mon.name} zone {zs}"
 
 
-def arrange(cfg: dict, dry_run: bool = False) -> dict:
+def arrange(cfg: dict, dry_run: bool = False, preset: str | None = None) -> dict:
     """Tidy all windows now. cfg is the "arrange" section of config.json."""
     user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+    cfg = resolve_config(cfg, preset)
     monitors = load_monitors(cfg)
     wins = load_windows(monitors, cfg)
     plan(monitors, wins, cfg)
@@ -798,7 +910,8 @@ def arrange(cfg: dict, dry_run: bool = False) -> dict:
             continue
         if host is None and p.keep:
             continue
-        unchanged = w.monitor is p.mon and w.current == p.zones and (w.maximized or not p.maximize)
+        unchanged = (not w.minimized and w.monitor is p.mon and w.current == p.zones
+                     and (w.maximized or not p.maximize))
         if host is not None:
             stacks.append((w, host))
             if not unchanged:
@@ -812,12 +925,16 @@ def arrange(cfg: dict, dry_run: bool = False) -> dict:
         log.info("%s%s", "[dry run] " if dry_run else "", a)
     moved = 0
     if not dry_run:
+        fg = user32.GetForegroundWindow()
+        restored = any(w.minimized for w, _p in moves)
         for w, p in moves:
             rect = p.mon.work if p.maximize else p.mon.placement_rect(p.zones)
             moved += move_window(w, rect, p.maximize)
         for w, host in stacks:  # put overflow windows directly behind their slot's owner
             user32.SetWindowPos(w.hwnd, host.hwnd, 0, 0, 0, 0,
                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        if restored and fg and not user32.IsIconic(fg) and user32.GetForegroundWindow() != fg:
+            user32.SetForegroundWindow(fg)
     log.info("arrange: %d windows, %d %s, %d overlapping",
              len(wins), len(moves) if dry_run else moved,
              "to move" if dry_run else "moved", len(stacks))
@@ -842,19 +959,31 @@ def monitor_title(m: Monitor) -> str:
 def layout_snapshot(cfg: dict) -> dict:
     """Monitors, their FancyZones tiles and the running programs, for the GUI."""
     user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
-    monitors = load_monitors(cfg)
+    base_cfg = {k: v for k, v in cfg.items() if k not in ("layouts", "presets")}
+    monitors = load_monitors(base_cfg)
+    _applied, custom_list, custom = _read_fancyzones()
+    sorted_custom = sorted(custom_list, key=lambda c: str(c.get("name", "")).lower())
+
+    def options_for(m: Monitor) -> list[dict]:
+        out = []
+        for c in sorted_custom:
+            if res := _zones_for_layout(c["uuid"], m.work, custom):
+                out.append({"id": c["uuid"], "name": res[0], "zones": [list(z) for z in res[1]]})
+        return out
+
     return {
         "monitors": [{"name": m.name, "title": monitor_title(m), "rect": list(m.rect),
                       "work": list(m.work), "layout": m.layout, "layout_id": m.layout_id,
                       "zones": [list(z) for z in m.zones], "managed": m.managed,
-                      "ignored": m.ignored} for m in monitors],
-        "programs": sorted({w.process for w in load_windows(monitors, cfg) if w.process},
+                      "ignored": m.ignored, "layout_options": options_for(m)} for m in monitors],
+        "programs": sorted({w.process for w in load_windows(monitors, base_cfg) if w.process},
                            key=str.lower),
     }
 
 
-def describe(cfg: dict) -> str:
+def describe(cfg: dict, preset: str | None = None) -> str:
     user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+    cfg = resolve_config(cfg, preset)
     monitors = load_monitors(cfg)
     lines = ["Monitors (left to right):"]
     for m in monitors:
@@ -863,7 +992,8 @@ def describe(cfg: dict) -> str:
                      f"  layout '{m.layout}' ({len(m.zones)} zones)  {state}")
     lines.append("Windows (top of z-order first):")
     for w in load_windows(monitors, cfg):
-        where = ("maximized" if w.maximized else
+        where = ("minimized" if w.minimized else
+                 "maximized" if w.maximized else
                  f"zone {'+'.join(str(z + 1) for z in w.current)}" if w.current else
                  "unzoned, fully visible" if w.visible else "unzoned")
         lines.append(f"  [{w.priority:>3}] {w.label():<64} {w.monitor.name:<10} {where}")
@@ -873,6 +1003,7 @@ def describe(cfg: dict) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--config", default=str(Path(__file__).resolve().parent / "config.json"))
+    ap.add_argument("--preset", help="layout preset name under arrange.presets")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--list", action="store_true", help="show monitors and windows, move nothing")
     g.add_argument("--dry-run", action="store_true", help="print the plan, move nothing")
@@ -883,9 +1014,9 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8")).get("arrange", {})
     if args.list:
-        print(describe(cfg))
+        print(describe(cfg, preset=args.preset))
     else:
-        arrange(cfg, dry_run=args.dry_run)
+        arrange(cfg, dry_run=args.dry_run, preset=args.preset)
 
 
 if __name__ == "__main__":

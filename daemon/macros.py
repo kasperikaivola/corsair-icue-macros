@@ -21,10 +21,53 @@ import time
 
 log = logging.getLogger("gkeys.macros")
 
-ACTION_TYPES = ("none", "arrange", "keys", "open", "run")
+ACTION_TYPES = ("none", "arrange", "snap", "keys", "powertoys", "open", "run")
+SNAP_DIRECTIONS = ("left", "right", "up", "down")
 COLOR_STATES = ("running", "success", "failed", "active")
 
+# (tool id, display label, trigger kind: 'event'|'uri'|'exe', target)
+POWERTOYS_TOOLS = (
+    ("color_picker", "Color Picker", "event",
+     r"Local\ShowColorPickerEvent-8c46be2a-3e05-4186-b56b-4ae986ef2525"),
+    ("text_extractor", "Text Extractor", "event",
+     r"Local\PowerOCREvent-dc864e06-e1af-4ecc-9078-f98bee745e3a"),
+    ("command_palette", "Command Palette", "uri", "x-cmdpal://"),
+    ("screen_ruler", "Screen Ruler", "event",
+     r"Local\MeasureToolEvent-3d46745f-09b3-4671-a577-236be7abd199"),
+    ("advanced_paste", "Advanced Paste", "event", r"Local\PowerToys_AdvancedPaste_ShowUI"),
+    ("always_on_top", "Always on Top (pin window)", "event",
+     r"Local\AlwaysOnTopPinEvent-892e0aa2-cfa8-4cc4-b196-ddeb32314ce8"),
+    ("fancyzones_editor", "FancyZones Editor", "event",
+     r"Local\FancyZones-ToggleEditorEvent-1e174338-06a3-472b-874d-073b21c62f14"),
+    ("workspaces", "Workspaces Editor", "event",
+     r"Local\Workspaces-LaunchEditorEvent-a55ff427-cf62-4994-a2cd-9f72139296bf"),
+    ("shortcut_guide", "Shortcut Guide", "event",
+     r"Local\ShortcutGuide-TriggerEvent-d4275ad3-2531-4d19-9252-c0becbd9b496"),
+    ("hosts_editor", "Hosts File Editor", "event",
+     r"Local\Hosts-ShowHostsEvent-5a0c0aae-5ff5-40f5-95c2-20e37ed671f0"),
+    ("env_vars", "Environment Variables", "event",
+     r"Local\PowerToysEnvironmentVariables-ShowEnvironmentVariablesEvent-1021f616-e951-4d64-b231-a8f972159978"),
+    ("registry_preview", "Registry Preview", "exe", r"WinUI3Apps\PowerToys.RegistryPreview.exe"),
+    ("find_my_mouse", "Find My Mouse", "event",
+     r"Local\FindMyMouseTriggerEvent-5a9dc5f4-1c74-4f2f-a66f-1b9b6a2f9b23"),
+    ("mouse_highlighter", "Mouse Highlighter", "event",
+     r"Local\MouseHighlighterTriggerEvent-1e3c9c3d-3fdf-4f9a-9a52-31c9b3c3a8f4"),
+    ("mouse_jump", "Mouse Jump", "event",
+     r"Local\MouseJumpEvent-aa0be051-3396-4976-b7ba-1a9cc7d236a5"),
+    ("crop_screenshot", "Crop and Lock (Screenshot)", "event",
+     r"Local\PowerToysCropAndLockScreenshotEvent-ff077ab2-8360-4bd1-864a-637389d35593"),
+    ("crop_reparent", "Crop and Lock (Reparent)", "event",
+     r"Local\PowerToysCropAndLockReparentEvent-6060860a-76a1-44e8-8d0e-6355785e9c36"),
+    ("crop_thumbnail", "Crop and Lock (Thumbnail)", "event",
+     r"Local\PowerToysCropAndLockThumbnailEvent-1637be50-da72-46b2-9220-b32b206b2434"),
+    ("light_switch", "Light Switch (toggle theme)", "event",
+     r"Local\PowerToys-LightSwitch-ToggleEvent-d8dc2f29-8c94-4ca1-8c5f-3e2b1e3c4f5a"),
+    ("settings", "PowerToys Settings", "uri", "powertoys://open_overview/"),
+)
+POWERTOYS_BY_ID = {tid: (label, kind, target) for tid, label, kind, target in POWERTOYS_TOOLS}
+
 MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x8, 0x4000
+OWN_KEYS = 0x474B4559  # dwExtraInfo tag on keys we send, see volume.py
 WM_HOTKEY, WM_QUIT, WM_APP = 0x0312, 0x0012, 0x8000
 
 _MODS = {"ctrl": MOD_CONTROL, "control": MOD_CONTROL, "alt": MOD_ALT, "shift": MOD_SHIFT,
@@ -68,7 +111,7 @@ def parse_combo(combo: str) -> tuple[int, int]:
 # ---- validation ---------------------------------------------------------------
 
 
-def _is_color(c) -> bool:
+def is_color(c) -> bool:
     return (isinstance(c, list) and len(c) == 3
             and all(type(v) is int and 0 <= v <= 255 for v in c))
 
@@ -86,11 +129,19 @@ def _action_problem(a) -> str | None:
     t = a.get("type", "none")
     if t not in ACTION_TYPES:
         return f"unknown action type {t!r}"
+    if t == "arrange":
+        preset = a.get("preset")
+        if preset is not None and (not isinstance(preset, str) or not preset.strip()):
+            return "preset must be text"
+    if t == "snap" and a.get("direction") not in SNAP_DIRECTIONS:
+        return "snap needs a direction: left, right, up or down"
     if t == "keys":
         try:
             parse_combo(a.get("keys"))
         except ValueError as e:
             return str(e)
+    if t == "powertoys" and a.get("tool") not in POWERTOYS_BY_ID:
+        return "choose a PowerToys tool"
     if t == "open" and not (isinstance(a.get("target"), str) and a["target"].strip()):
         return "open needs a target"
     if t == "run":
@@ -103,21 +154,56 @@ def _action_problem(a) -> str | None:
     return None
 
 
-def _slot_problems(slots) -> list[str]:
-    """arrange.slots: monitor -> layout id -> zone index -> program."""
+def _slot_problems(slots, prefix: str = "arrange.slots") -> list[str]:
+    """slots: monitor -> layout id -> zone index -> program."""
     if not isinstance(slots, dict):
-        return ["arrange.slots must be an object"]
+        return [f"{prefix} must be an object"]
     out = []
     for mon, layouts in slots.items():
         for layout, zones in (layouts.items() if isinstance(layouts, dict) else [("", None)]):
             if not isinstance(zones, dict):
-                out.append(f"arrange.slots.{mon}: expected layout -> zone -> program")
+                out.append(f"{prefix}.{mon}: expected layout -> zone -> program")
                 continue
             for z, program in zones.items():
                 if not re.fullmatch(r"\d+", z):
-                    out.append(f"arrange.slots.{mon}: {z!r} is not a zone number")
+                    out.append(f"{prefix}.{mon}: {z!r} is not a zone number")
                 if not isinstance(program, str) or not program.strip() or re.search(r"[\\/]", program):
-                    out.append(f"arrange.slots.{mon} zone {z}: program must be a file name")
+                    out.append(f"{prefix}.{mon} zone {z}: program must be a file name")
+    return out
+
+
+def _layouts_problems(layouts, prefix: str) -> list[str]:
+    if not isinstance(layouts, dict):
+        return [f"{prefix} must be an object"]
+    out = []
+    for mon, lid in layouts.items():
+        if not isinstance(mon, str) or not mon.strip() or not isinstance(lid, str) or not lid.strip():
+            out.append(f"{prefix}: monitor and layout id must be non-empty text")
+    return out
+
+
+def _preset_problems(presets) -> list[str]:
+    if not isinstance(presets, dict):
+        return ["arrange.presets must be an object"]
+    out = []
+    seen_lower: set[str] = set()
+    for name, entry in presets.items():
+        if not isinstance(name, str) or not name.strip():
+            out.append("arrange.presets: preset name must be non-empty text")
+            continue
+        low = name.strip().lower()
+        if low == "default":
+            out.append("arrange.presets: 'Default' is reserved for the main layout")
+        if low in seen_lower:
+            out.append(f"arrange.presets: duplicate preset name {name!r}")
+        seen_lower.add(low)
+        if not isinstance(entry, dict):
+            out.append(f"arrange.presets.{name}: must be an object")
+            continue
+        if "slots" in entry:
+            out += _slot_problems(entry["slots"], f"arrange.presets.{name}.slots")
+        if "layouts" in entry:
+            out += _layouts_problems(entry["layouts"], f"arrange.presets.{name}.layouts")
     return out
 
 
@@ -144,7 +230,7 @@ def validate_config(cfg) -> list[str]:
         out.append("colors is missing")
     else:
         out += [f"colors.{s}: must be three whole numbers from 0 to 255"
-                for s in COLOR_STATES if not _is_color(colors.get(s))]
+                for s in COLOR_STATES if not is_color(colors.get(s))]
     for name, lo, hi in (("fps", 1, 120), ("breathing_period_s", 0.1, 60), ("breathing_min", 0, 1),
                          ("success_hold_s", 0, 86400), ("failed_hold_s", 0, 86400),
                          ("fade_s", 0, 60)):
@@ -153,6 +239,12 @@ def validate_config(cfg) -> list[str]:
     prio = cfg.get("layer_priority", 200)
     if type(prio) is not int or not 0 <= prio <= 255:
         out.append("layer_priority: must be a whole number from 0 to 255")
+    admin = cfg.get("run_as_admin")
+    if admin is not None and not isinstance(admin, bool):
+        out.append("run_as_admin: must be true or false")
+
+    import volume  # volume imports this module
+    out += volume.validate(cfg.get("volume_wheel"))
 
     keys = cfg.get("keys", {})
     if not isinstance(keys, dict):
@@ -163,6 +255,10 @@ def validate_config(cfg) -> list[str]:
         out.append("arrange must be an object")
     else:
         out += _slot_problems(arrange.get("slots", {}))
+        if "layouts" in arrange:
+            out += _layouts_problems(arrange["layouts"], "arrange.layouts")
+        if "presets" in arrange:
+            out += _preset_problems(arrange["presets"])
     legacy = arrange.get("hotkey") if isinstance(arrange, dict) else None
     if legacy:
         try:
@@ -178,7 +274,7 @@ def validate_config(cfg) -> list[str]:
             continue
         if not isinstance(k.get("label") or "", str):
             out.append(f"{name}: label must be text")
-        if k.get("color") is not None and not _is_color(k["color"]):
+        if k.get("color") is not None and not is_color(k["color"]):
             out.append(f"{name}: color must be three whole numbers from 0 to 255")
         actions = [("", k.get("action"))]
         apps = k.get("apps") or {}
@@ -191,6 +287,12 @@ def validate_config(cfg) -> list[str]:
         for where, a in actions:
             if problem := _action_problem(a):
                 out.append(f"{name}{where}: {problem}")
+            elif isinstance(a, dict) and a.get("type") == "arrange":
+                preset = a.get("preset")
+                if isinstance(preset, str) and preset.strip() and preset.strip().lower() != "default":
+                    presets = arrange.get("presets") if isinstance(arrange, dict) else None
+                    if not isinstance(presets, dict) or preset not in presets:
+                        out.append(f"{name}{where}: unknown layout preset {preset!r}")
         combo = k.get("trigger")
         if not combo:
             continue
@@ -205,8 +307,8 @@ def validate_config(cfg) -> list[str]:
         if not parsed[0] and not 0x7C <= parsed[1] <= 0x87:  # bare F13-F24 are fine
             out.append(f"{name}: trigger {combo} needs Ctrl, Alt, Shift or Win")
         for where, a in actions:
-            if (isinstance(a, dict) and a.get("type") == "keys" and not _action_problem(a)
-                    and parse_combo(a["keys"]) == parsed):
+            sent = sent_combo(a) if isinstance(a, dict) and not _action_problem(a) else None
+            if sent and parse_combo(sent) == parsed:
                 out.append(f"{name}{where}: would send its own trigger")
     return out
 
@@ -243,13 +345,23 @@ _user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
 _user32.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
 _user32.PeekMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT, wt.UINT]
 _user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
+_user32.MapVirtualKeyW.argtypes = [wt.UINT, wt.UINT]
+_user32.MapVirtualKeyW.restype = wt.UINT
+_kernel32.OpenEventW.argtypes = [wt.DWORD, wt.BOOL, wt.LPCWSTR]
+_kernel32.OpenEventW.restype = wt.HANDLE
+_kernel32.SetEvent.argtypes = [wt.HANDLE]
+_kernel32.SetEvent.restype = wt.BOOL
+_kernel32.CloseHandle.argtypes = [wt.HANDLE]
+_kernel32.CloseHandle.restype = wt.BOOL
 
-_MOD_VKS = ((MOD_CONTROL, 0x11), (MOD_ALT, 0x12), (MOD_SHIFT, 0x10), (MOD_WIN, 0x5B))
+# Left-side modifier VKs match physical presses for WH_KEYBOARD_LL hooks (PowerToys, etc.).
+_MOD_VKS = ((MOD_CONTROL, 0xA2), (MOD_ALT, 0xA4), (MOD_SHIFT, 0xA0), (MOD_WIN, 0x5B))
 
 
 def _key_input(vk: int, up: bool) -> _INPUT:
     flags = (0x1 if vk in _EXTENDED else 0) | (0x2 if up else 0)
-    return _INPUT(1, _UNION(ki=_KEYBDINPUT(vk, 0, flags, 0, 0)))
+    scan = _user32.MapVirtualKeyW(vk, 0) & 0xFF
+    return _INPUT(1, _UNION(ki=_KEYBDINPUT(vk, scan, flags, 0, OWN_KEYS)))
 
 
 def combo_events(combo: str) -> list[tuple[int, bool]]:
@@ -272,16 +384,82 @@ def send_combo(combo: str) -> None:
         raise OSError("Windows blocked the keystroke (is an elevated window focused?)")
 
 
+def sent_combo(action: dict) -> str | None:
+    """The key combination an action types, if it types one. Snapping is Windows' own
+    Win+arrow, so FancyZones' "override Windows Snap" settings apply."""
+    t = action.get("type")
+    if t == "keys":
+        return action["keys"]
+    if t == "snap":
+        return f"win+{action['direction']}"
+    return None
+
+
+def _powertoys_dir() -> str | None:
+    try:
+        import winreg
+        for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                with winreg.OpenKey(root, r"SOFTWARE\Classes\powertoys\shell\open\command") as k:
+                    cmd = str(winreg.QueryValueEx(k, "")[0])
+                exe = cmd.split('"')[1] if cmd.startswith('"') else cmd.split()[0]
+                d = os.path.dirname(exe)
+                if os.path.isdir(d):
+                    return d
+            except OSError:
+                continue
+    except ImportError:
+        pass
+    for var in ("ProgramFiles", "ProgramW6432", "LOCALAPPDATA"):
+        base = os.environ.get(var)
+        if base:
+            cand = os.path.join(base, "PowerToys")
+            if os.path.isdir(cand):
+                return cand
+    return None
+
+
+def run_powertoys(tool_id: str) -> None:
+    """Trigger a PowerToys utility directly via its named event, URI scheme, or executable."""
+    entry = POWERTOYS_BY_ID.get(tool_id)
+    if not entry:
+        raise ValueError(f"unknown PowerToys tool {tool_id!r}")
+    label, kind, target = entry
+    if kind == "event":
+        handle = _kernel32.OpenEventW(0x0002, False, target)  # EVENT_MODIFY_STATE
+        if not handle:
+            raise RuntimeError(
+                f"PowerToys {label} is not active (is PowerToys running with {label} enabled?)"
+            )
+        try:
+            if not _kernel32.SetEvent(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            _kernel32.CloseHandle(handle)
+    elif kind == "uri":
+        os.startfile(target)
+    elif kind == "exe":
+        base = _powertoys_dir()
+        exe = os.path.join(base, target) if base else ""
+        if not exe or not os.path.exists(exe):
+            raise FileNotFoundError(f"PowerToys {label} executable was not found")
+        subprocess.Popen([exe], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+
+
 def run_action(action: dict | None, arrange) -> None:
     """Run one action now. `arrange` is called for the arrange type."""
     action = action or {}
     t = action.get("type", "none")
     if t == "arrange":
-        result = arrange()
+        preset = action.get("preset")
+        result = arrange(preset=preset) if preset else arrange()
         if "error" in result:
             raise RuntimeError(result["error"])
-    elif t == "keys":
-        send_combo(action["keys"])
+    elif t in ("keys", "snap"):
+        send_combo(sent_combo(action))
+    elif t == "powertoys":
+        run_powertoys(str(action.get("tool") or ""))
     elif t == "open":
         target = os.path.expandvars(action["target"]).strip()
         # Windows shows a blocking error dialog for a missing path; fail instead.

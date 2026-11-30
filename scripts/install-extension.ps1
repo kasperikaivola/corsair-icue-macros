@@ -2,10 +2,13 @@
 #
 #   install-extension.cmd                  into VS Code Insiders, or stable if Insiders is missing
 #   install-extension.cmd -Editor code     into a specific editor (its command-line name)
-param([string]$Editor)
+#   install-extension.cmd -PackageOnly     only build the .vsix
+param([string]$Editor, [switch]$PackageOnly)
 $ErrorActionPreference = 'Stop'
 
-if (-not $Editor) {
+if ($PackageOnly) {
+    # no editor needed
+} elseif (-not $Editor) {
     $Editor = 'code-insiders', 'code' |
         Where-Object { Get-Command $_ -ErrorAction SilentlyContinue } | Select-Object -First 1
     if (-not $Editor) { throw 'Neither code-insiders nor code is on PATH.' }
@@ -21,6 +24,7 @@ try {
         & npm.cmd @step
         if ($LASTEXITCODE) { throw "npm $step failed." }
     }
+    if ($PackageOnly) { exit 0 }
     $pkg = Get-Content package.json -Raw | ConvertFrom-Json
     $vsix = "$($pkg.name)-$($pkg.version).vsix"
     Write-Host "Installing $vsix into $Editor"
