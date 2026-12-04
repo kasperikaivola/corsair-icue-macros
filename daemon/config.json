@@ -29,8 +29,7 @@
       "label": "Layout Web",
       "color": [0, 80, 255],
       "action": {
-        "type": "arrange",
-        "preset": "Web"
+        "type": "arrange"
       }
     },
     "G3": {
@@ -42,35 +41,93 @@
       }
     },
     "G4": {
-      "color": [0, 0, 0]
+      "label": "Explorer",
+      "color": [210, 175, 90],
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "ctrl+alt+shift+f4"
+        }
+      }
     },
     "G5": {
-      "color": [0, 0, 0]
+      "label": "Search",
+      "color": [90, 180, 210],
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "ctrl+alt+shift+f11"
+        }
+      }
     },
     "G6": {
       "color": [0, 0, 0]
     },
     "G7": {
-      "color": [0, 0, 0],
-      "action": {
-        "type": "snap",
-        "direction": "left"
+      "label": "Stage & AI message",
+      "needs_report": true,
+      "color": [170, 120, 210],
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "ctrl+alt+shift+f9"
+        }
       }
     },
     "G8": {
-      "color": [0, 0, 0]
+      "label": "Commit & push",
+      "needs_report": true,
+      "color": [60, 170, 210],
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "ctrl+alt+shift+f10"
+        }
+      }
     },
     "G9": {
-      "color": [0, 0, 0]
+      "label": "Build & install",
+      "needs_report": true,
+      "color": [160, 160, 160],
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "ctrl+alt+shift+f7"
+        }
+      }
     },
     "G10": {
-      "color": [0, 0, 0]
+      "label": "Build",
+      "needs_report": true,
+      "color": [200, 117, 0],
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "ctrl+alt+shift+f5"
+        }
+      }
     },
     "G11": {
-      "color": [0, 0, 0]
+      "label": "Build & run",
+      "needs_report": true,
+      "color": [0, 200, 67],
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "ctrl+alt+shift+f6"
+        }
+      }
     },
     "G12": {
-      "color": [0, 0, 0]
+      "label": "Build installer",
+      "needs_report": true,
+      "color": [117, 0, 200],
+      "apps": {
+        "Code - Insiders.exe": {
+          "type": "keys",
+          "keys": "ctrl+alt+shift+f8"
+        }
+      }
     },
     "G13": {
       "label": "Command Palette",
@@ -153,36 +210,6 @@
   "arrange": {
     "led_key": "G1",
     "ignore_monitors": ["PHL01EA"],
-    "slots": {
-      "DEL4080": {
-        "{B6186BA6-7727-4492-B0C3-8F3ADC8B0730}": {
-          "1": "Code - Insiders.exe",
-          "0": "Code - Insiders.exe"
-        }
-      },
-      "SAM0BC9": {
-        "{B6186BA6-7727-4492-B0C3-8F3ADC8B0730}": {
-          "0": "firefox.exe",
-          "1": "Code - Insiders.exe"
-        }
-      },
-      "DELD070": {
-        "{3ABCCB83-9481-4B5A-A7DA-CBA888A45269}": {
-          "0": "firefox.exe",
-          "1": "firefox.exe",
-          "2": "firefox.exe"
-        }
-      },
-      "ACI28A3": {
-        "{58541B50-A943-4302-82A0-83EF27D43C29}": {
-          "6": "GLMv5.exe",
-          "1": "explorer.exe",
-          "3": "explorer.exe",
-          "0": "notepad++.exe",
-          "4": "TidalNative.Avalonia.exe"
-        }
-      }
-    },
     "fill_order": ["SAM0BC9", "DEL4080", "DELD070", "ACI28A3"],
     "monitors": {
       "DELD070": {
@@ -213,31 +240,6 @@
     ],
     "ignore_classes": [],
     "presets": {
-      "Web": {
-        "slots": {
-          "SAM0BC9": {
-            "{B6186BA6-7727-4492-B0C3-8F3ADC8B0730}": {
-              "0": "firefox.exe",
-              "1": "firefox.exe"
-            }
-          },
-          "DEL4080": {
-            "{B6186BA6-7727-4492-B0C3-8F3ADC8B0730}": {
-              "0": "Code - Insiders.exe",
-              "1": "Code - Insiders.exe"
-            }
-          },
-          "ACI28A3": {
-            "{58541B50-A943-4302-82A0-83EF27D43C29}": {
-              "6": "GLMv5.exe",
-              "4": "TidalNative.Avalonia.exe",
-              "0": "notepad++.exe",
-              "1": "explorer.exe",
-              "3": "explorer.exe"
-            }
-          }
-        }
-      },
       "Vibecoding": {
         "slots": {
           "DEL4080": {
@@ -261,11 +263,18 @@
           },
           "ACI28A3": {
             "{58541B50-A943-4302-82A0-83EF27D43C29}": {
-              "6": "GLMv5.exe",
+              "6": {
+                "program": "GLMv5.exe",
+                "priority": "low"
+              },
               "1": "explorer.exe",
-              "3": "explorer.exe",
+              "3": {
+                "program": "explorer.exe",
+                "priority": "low"
+              },
               "0": "notepad++.exe",
-              "4": "TidalNative.Avalonia.exe"
+              "4": "TidalNative.Avalonia.exe",
+              "2": "Telegram.exe"
             }
           }
         }
@@ -282,6 +291,40 @@
           }
         }
       }
-    }
+    },
+    "slots": {
+      "SAM0BC9": {
+        "{B6186BA6-7727-4492-B0C3-8F3ADC8B0730}": {
+          "0": "firefox.exe",
+          "1": "firefox.exe"
+        }
+      },
+      "DEL4080": {
+        "{B6186BA6-7727-4492-B0C3-8F3ADC8B0730}": {
+          "0": "Code - Insiders.exe",
+          "1": "Code - Insiders.exe"
+        }
+      },
+      "ACI28A3": {
+        "{58541B50-A943-4302-82A0-83EF27D43C29}": {
+          "6": {
+            "program": "GLMv5.exe",
+            "priority": "low"
+          },
+          "4": "TidalNative.Avalonia.exe",
+          "0": "notepad++.exe",
+          "1": "explorer.exe",
+          "3": {
+            "program": "explorer.exe",
+            "priority": "low"
+          },
+          "5": {
+            "program": "Telegram.exe",
+            "priority": "low"
+          }
+        }
+      }
+    },
+    "default_name": "Web"
   }
 }

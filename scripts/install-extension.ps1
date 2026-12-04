@@ -3,11 +3,20 @@
 #   install-extension.cmd                  into VS Code Insiders, or stable if Insiders is missing
 #   install-extension.cmd -Editor code     into a specific editor (its command-line name)
 #   install-extension.cmd -PackageOnly     only build the .vsix
-param([string]$Editor, [switch]$PackageOnly)
+#   install-extension.ps1 -ExecPath <exe>  into the VS Code build of that Code.exe (a task passes
+#                                          ${execPath}: the VS Code that runs it)
+param([string]$Editor, [string]$ExecPath, [switch]$PackageOnly)
 $ErrorActionPreference = 'Stop'
 
 if ($PackageOnly) {
     # no editor needed
+} elseif ($ExecPath) {
+    # its CLI: bin\code.cmd, bin\code-insiders.cmd... (new_* is a downloaded update, not yet applied)
+    $bin = Join-Path (Split-Path $ExecPath -Parent) 'bin'
+    $cli = @(Get-ChildItem $bin -Filter '*.cmd' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notlike 'new_*' -and $_.Name -notlike '*tunnel*' })
+    if ($cli.Count -ne 1) { throw "Expected one VS Code command line in $bin, found $($cli.Count)." }
+    $Editor = $cli[0].FullName
 } elseif (-not $Editor) {
     $Editor = 'code-insiders', 'code' |
         Where-Object { Get-Command $_ -ErrorAction SilentlyContinue } | Select-Object -First 1

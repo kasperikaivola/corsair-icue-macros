@@ -108,8 +108,10 @@ class HookTests(unittest.TestCase):
             make_midi=lambda p: FakeMidiOut(p, open_ok=False),
             make_midi_in=FakeMidiIn,
         )
-        w.configure({"enabled": True, "port": "Missing", "mode": "absolute"})
-        _drain(w)
+        with self.assertLogs("gkeys.volume", "WARNING") as logs:  # expected: keep it out of the output
+            w.configure({"enabled": True, "port": "Missing", "mode": "absolute"})
+            _drain(w)
+        self.assertIn("not available", logs.output[0])
         self.assertFalse(w.active)
         self.assertFalse(w.on_key(volume.VK_VOLUME_DOWN, True, 0))
 

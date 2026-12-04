@@ -1,19 +1,25 @@
-// Merge into %APPDATA%\Code\User\keybindings.json.
+// Merge into your user keybindings.json (VS Code Insiders:
+// %APPDATA%\Code - Insiders\User\keybindings.json).
 // The daemon sends these combos when a G-key is pressed in VS Code
 // (daemon/config.json > keys > apps).
 [
-  // Row 4 - Build / Run
-  { "key": "ctrl+alt+shift+f5",  "command": "gkeys.runTask",        "args": { "task": "build", "key": "G10" } },
-  { "key": "ctrl+alt+shift+f6",  "command": "gkeys.startDebugging", "args": { "key": "G11" } },
-  // G12 -> plain Shift+F5 (stop debugging); G11 goes back to idle on its own.
+  // Build & install / Build / Run / Installer. What each key does is set by gkeys.keys and gkeys.actions,
+  // so these bindings stay the same for every project. One line per G-key.
+  { "key": "ctrl+alt+shift+f9",  "command": "gkeys.press", "args": { "key": "G7" } },
+  { "key": "ctrl+alt+shift+f10", "command": "gkeys.press", "args": { "key": "G8" } },
+  { "key": "ctrl+alt+shift+f7",  "command": "gkeys.press", "args": { "key": "G9" } },
+  { "key": "ctrl+alt+shift+f5",  "command": "gkeys.press", "args": { "key": "G10" } },
+  { "key": "ctrl+alt+shift+f6",  "command": "gkeys.press", "args": { "key": "G11" } },
+  { "key": "ctrl+alt+shift+f8",  "command": "gkeys.press", "args": { "key": "G12" } },
 
-  // Row 5 - Git
-  { "key": "ctrl+alt+shift+f1",  "command": "git.stageAll" },        // G13
-  { "key": "ctrl+alt+shift+f2",  "command": "git.commit" },          // G14
-  { "key": "ctrl+alt+shift+f3",  "command": "git.sync" },            // G15
+  // Git: ordinary VS Code commands, no lights
+  { "key": "ctrl+alt+shift+f1",  "command": "git.stageAll" },        // G16
+  { "key": "ctrl+alt+shift+f2",  "command": "git.commit" },          // G17
+  { "key": "ctrl+alt+shift+f3",  "command": "git.sync" },            // G18
 
-  // Row 6 - Ship
-  { "key": "ctrl+alt+shift+f9",  "command": "gkeys.runTask",        "args": { "task": "build & deploy", "key": "G16" } },
-  { "key": "ctrl+alt+shift+f10", "command": "gkeys.runTask",        "args": { "task": "test", "key": "G17" } },
-  { "key": "ctrl+alt+shift+f11", "command": "testing.runAtCursor" }  // G18
+  // Sidepanel tabs (toggle closed if already open): G4 Explorer, G5 Search
+  { "key": "ctrl+alt+shift+f4",  "command": "workbench.view.explorer", "when": "!sideBarVisible || activeViewlet != 'workbench.view.explorer'" },
+  { "key": "ctrl+alt+shift+f4",  "command": "workbench.action.closeSidebar", "when": "sideBarVisible && activeViewlet == 'workbench.view.explorer'" },
+  { "key": "ctrl+alt+shift+f11", "command": "workbench.view.search", "when": "!sideBarVisible || activeViewlet != 'workbench.view.search'" },
+  { "key": "ctrl+alt+shift+f11", "command": "workbench.action.closeSidebar", "when": "sideBarVisible && activeViewlet == 'workbench.view.search'" }
 ]

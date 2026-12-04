@@ -1,0 +1,11 @@
+{
+  "python.defaultInterpreterPath": "${workspaceFolder}\\daemon\\.venv\\Scripts\\python.exe",
+  // install (G9), build (G10) and installer (G12) are found by themselves: the tasks "install"
+  // and "installer", and the default build task. run (G11) is a job, not a program: the key
+  // breathes during build + daemon restart + reopening the editor, then goes green.
+  // No debug: a daemon started from VS Code would run without admin rights and take the keys
+  // away from the background one.
+  "gkeys.actions": {
+    "run": [{ "action": "build" }, { "task": "restart daemon" }, { "task": "open editor" }]
+  }
+}

@@ -592,16 +592,24 @@ class LayoutView(QWidget):
 
     `on_pick(key)`, `on_move(direction)` and `on_focus()` report input; `on_step(+-1)`
     returns False at either end so Tab can leave the view. Supports mousewheel zoom
-    and drag panning when zoomed in.
+    and drag panning when zoomed in. Dragging a tile that has a program onto another
+    editable tile calls `on_drop(source, target, copy)` (copy: Ctrl held); Esc cancels.
     """
 
-    def __init__(self, theme: Theme, on_pick, on_move, on_step, on_focus):
+    def __init__(self, theme: Theme, on_pick, on_move, on_step, on_focus, on_drop=None):
         super().__init__()
         self.theme = theme
         self.on_pick, self.on_move = on_pick, on_move
         self.on_step, self.on_focus = on_step, on_focus
+        self.on_drop = on_drop
+        self._drag_src = None  # tile under the press that could be dragged
+        self._dragging = False
+        self._drag_pos: QPointF | None = None
+        self._drop_key = None  # where a drop would land
+        self._drag_copy = False
         self.monitors: list[dict] = []
         self.assignments: dict[str, dict[int, str]] = {}
+        self.low: dict[str, set[int]] = {}  # tiles with a low-priority program
         self.selected = None
         self.message = ""
         self.tiles: list = []  # [(key, (x1, y1, x2, y2))]
@@ -618,9 +626,9 @@ class LayoutView(QWidget):
         self.setMinimumSize(200, 140)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
-    def set_content(self, monitors, assignments, selected, message="") -> None:
+    def set_content(self, monitors, assignments, selected, message="", low=None) -> None:
         prev_selected = self.selected
-        self.monitors, self.assignments = monitors, assignments
+        self.monitors, self.assignments, self.low = monitors, assignments, low or {}
         self.selected, self.message = selected, message
         if not monitors:
             self.zoom_level, self.pan_offset = 1.0, (0.0, 0.0)
@@ -670,6 +678,7 @@ class LayoutView(QWidget):
         tf = self._transform()
         for mon in self.monitors:
             assign = self.assignments.get(mon["name"], {})
+            low = self.low.get(mon["name"], set())
             for i, zone in enumerate(mon["zones"]):
                 x1, y1, x2, y2 = gm.to_canvas(zone, tf)
                 x1, y1, x2, y2 = x1 + 1, y1 + 1, x2 - 1, y2 - 1
@@ -677,6 +686,7 @@ class LayoutView(QWidget):
                 key = (mon["name"], i)
                 self.tiles.append((key, (x1, y1, x2, y2)))
                 self.meta[key] = {"mon": mon, "idx": i, "program": assign.get(i),
+                                  "priority": "low" if i in low and assign.get(i) else "normal",
                                   "editable": gm.monitor_editable(mon), "zone": zone}
 
     def resizeEvent(self, event) -> None:
@@ -689,7 +699,8 @@ class LayoutView(QWidget):
             return ""
         z = meta["zone"]
         text = (f"{meta['mon']['name']}, tile {meta['idx'] + 1}\n"
-                f"Program: {meta['program'] or gm.ANY_PROGRAM}\n"
+                f"Program: {meta['program'] or gm.ANY_PROGRAM}"
+                + (" (low priority: may be covered)" if meta["priority"] == "low" else "") + "\n"
                 f"{int(z[2] - z[0])} x {int(z[3] - z[1])} px")
         return text if meta["editable"] else text + "\nIgnored: not editable"
 
@@ -713,13 +724,47 @@ class LayoutView(QWidget):
 
     def keyPressEvent(self, event) -> None:
         arrows = {Qt.Key_Left: "left", Qt.Key_Right: "right", Qt.Key_Up: "up", Qt.Key_Down: "down"}
-        if event.key() in arrows:
+        if self._dragging and event.key() == Qt.Key_Escape:
+            self._end_drag()
+            self._update_cursor(self._drag_pos)
+        elif self._dragging and event.key() == Qt.Key_Control:
+            self._drag_to(self._drag_pos, True)
+        elif event.key() in arrows:
             self.on_move(arrows[event.key()])
         else:
             super().keyPressEvent(event)
 
+    def keyReleaseEvent(self, event) -> None:
+        if self._dragging and event.key() == Qt.Key_Control:
+            self._drag_to(self._drag_pos, False)
+        else:
+            super().keyReleaseEvent(event)
+
+    # -- dragging a tile's program onto another tile
+
+    def _draggable(self, key) -> bool:
+        meta = self.meta.get(key)
+        return bool(self.on_drop and meta and meta["editable"] and meta["program"])
+
+    def _drop_target(self, pos: QPointF):
+        key = gm.hit_tile(self.tiles, pos.x(), pos.y())
+        meta = self.meta.get(key)
+        return key if meta and meta["editable"] and key != self._drag_src else None
+
+    def _drag_to(self, pos: QPointF, copy: bool) -> None:
+        self._dragging, self._drag_pos, self._drag_copy = True, pos, copy
+        self._drop_key = self._drop_target(pos)
+        self.update()
+
+    def _end_drag(self) -> None:
+        self._drag_src, self._dragging, self._drop_key = None, False, None
+        self.update()
+
     def _update_cursor(self, pos: QPointF | None = None) -> None:
-        if self._panning:
+        if self._dragging:
+            self.setCursor(Qt.ForbiddenCursor if self._drop_key is None else
+                           Qt.DragCopyCursor if self._drag_copy else Qt.DragMoveCursor)
+        elif self._panning:
             self.setCursor(Qt.ClosedHandCursor)
         elif pos is not None and self._reset_rect and self._reset_rect.contains(pos):
             self.setCursor(Qt.PointingHandCursor)
@@ -756,18 +801,30 @@ class LayoutView(QWidget):
             self.reset_zoom()
             self._update_cursor(pos)
             return
+        if self._dragging:  # a drag whose release never came
+            self._end_drag()
         if event.button() in (Qt.LeftButton, Qt.MiddleButton):
             self._press_pos = pos
             self._press_btn = event.button()
             self._panning = False
             self._pan_start = self.pan_offset
-            if event.button() == Qt.LeftButton and self.zoom_level <= 1.0:
+            self._drag_src = None
+            if event.button() == Qt.LeftButton:
                 key = gm.hit_tile(self.tiles, pos.x(), pos.y())
-                if key:
+                if key and self.zoom_level <= 1.0:
                     self.on_pick(key)
+                if self._draggable(key):
+                    self._drag_src = key
 
     def mouseMoveEvent(self, event) -> None:
         pos = event.position()
+        if (self._drag_src is not None and self._press_pos is not None
+                and self._press_btn == Qt.LeftButton and event.buttons() & Qt.LeftButton
+                and (self._dragging or (pos - self._press_pos).manhattanLength()
+                     >= QApplication.startDragDistance())):
+            self._drag_to(pos, bool(event.modifiers() & Qt.ControlModifier))
+            self._update_cursor(pos)
+            return
         can_pan = (self._press_pos is not None and self.zoom_level > 1.0
                    and self._press_btn in (Qt.LeftButton, Qt.MiddleButton)
                    and bool(event.buttons() & self._press_btn))
@@ -791,6 +848,15 @@ class LayoutView(QWidget):
         self._press_pos = None
         self._press_btn = None
         self._panning = False
+        if self._dragging:
+            src, copy = self._drag_src, bool(event.modifiers() & Qt.ControlModifier)
+            dst = self._drop_target(pos)
+            self._end_drag()
+            if dst is not None:
+                self.on_drop(src, dst, copy)
+            self._update_cursor(pos)
+            return
+        self._drag_src = None
         if not was_panning and btn == Qt.LeftButton and event.button() == Qt.LeftButton and self.zoom_level > 1.0:
             key = gm.hit_tile(self.tiles, pos.x(), pos.y())
             if key:
@@ -804,7 +870,7 @@ class LayoutView(QWidget):
             self._update_cursor(event.position())
 
     def leaveEvent(self, event) -> None:
-        if not self._panning:
+        if not (self._panning or self._dragging):
             self.unsetCursor()
         super().leaveEvent(event)
 
@@ -873,6 +939,8 @@ class LayoutView(QWidget):
                 painter.setPen(t.color(ink))
                 inner = tile.adjusted(3, 0, -3, 0)
                 label = program or "Any"
+                if self.meta[key]["priority"] == "low":
+                    label += " (low)"
                 if tile.height() >= 2 * line + 4:
                     middle = inner.center().y()
                     text(QRectF(inner.left(), middle - line - 1, inner.width(), line + 1),
@@ -902,6 +970,8 @@ class LayoutView(QWidget):
             if self.hasFocus():
                 painter.setPen(QPen(t.color("focus"), 1, Qt.DotLine))
                 painter.drawRoundedRect(tile.adjusted(4, 4, -4, -4), 3, 3)
+        if self._dragging:
+            self._paint_drag(painter, shown, small)
         if self.zoom_level > 1.01:
             badge_text = f"{self.zoom_level:.1f}\u00d7 \u00b7 Reset"
             bw = metrics.horizontalAdvance(badge_text) + 14
@@ -914,3 +984,41 @@ class LayoutView(QWidget):
             painter.setPen(t.color("tooltip_fg"))
             painter.setFont(small)
             painter.drawText(badge, Qt.AlignCenter, badge_text)
+
+    def drag_label(self) -> str:
+        """What dropping here would do, shown next to the pointer."""
+        program = self.meta[self._drag_src]["program"]
+        target = self.meta.get(self._drop_key)
+        if target is None:
+            return program
+        if self._drag_copy:
+            return f"{program}: copy to tile {target['idx'] + 1}"
+        if target["program"]:
+            return f"{program}: swap with {target['program']}"
+        return f"{program}: move to tile {target['idx'] + 1}"
+
+    def _paint_drag(self, painter: QPainter, shown: dict, font: QFont) -> None:
+        t = self.theme
+        painter.setBrush(Qt.NoBrush)
+        if self._drag_src in shown:
+            painter.setPen(QPen(t.color("muted"), 2, Qt.DotLine))
+            painter.drawRoundedRect(shown[self._drag_src].adjusted(2, 2, -2, -2), 3, 3)
+        if self._drop_key in shown:
+            painter.setPen(QPen(t.color("focus"), 2.5, Qt.DashLine))
+            painter.drawRoundedRect(shown[self._drop_key].adjusted(1, 1, -1, -1), 4, 4)
+        if self._drag_pos is None or self._drag_src not in self.meta:
+            return
+        metrics = QFontMetricsF(font)
+        text = self.drag_label()
+        w = min(metrics.horizontalAdvance(text) + 14, max(40.0, self.width() - 8.0))
+        h = metrics.height() + 6
+        x = min(max(4.0, self._drag_pos.x() + 14), self.width() - w - 4)
+        y = min(max(4.0, self._drag_pos.y() + 16), self.height() - h - 4)
+        box = QRectF(x, y, w, h)
+        painter.setBrush(t.color("tooltip_bg"))
+        painter.setPen(QPen(t.color("thumb"), 1))
+        painter.drawRoundedRect(box, 4, 4)
+        painter.setPen(t.color("tooltip_fg"))
+        painter.setFont(font)
+        painter.drawText(box.adjusted(7, 0, -7, 0), Qt.AlignCenter,
+                         metrics.elidedText(text, Qt.ElideRight, box.width() - 14))

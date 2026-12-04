@@ -29,7 +29,7 @@ except ImportError:  # run from another directory
 
 parse_combo = macros.parse_combo
 ACTION_TYPES = macros.ACTION_TYPES
-DEFAULT_PRESET = "Default"
+DEFAULT_PRESET = macros.DEFAULT_PRESET
 
 KEY_COUNT = 18
 COLUMNS = 3
@@ -290,7 +290,7 @@ ACTION_FIELDS = {"none": (), "arrange": ("preset",), "snap": ("direction",), "ke
                  "powertoys": ("tool",), "open": ("target",), "run": ("command", "cwd")}
 
 
-def normalize_action(a) -> dict:
+def normalize_action(a, default_preset: str = DEFAULT_PRESET) -> dict:
     """Canonical form (known fields only) for comparing two actions."""
     if not isinstance(a, dict):
         return {"type": "none"}
@@ -300,7 +300,7 @@ def normalize_action(a) -> dict:
         v = a.get(f)
         if f == "preset" and isinstance(v, str):
             v = v.strip()
-            if not v or v.lower() == DEFAULT_PRESET.lower():
+            if not v or v.lower() == default_preset.lower():
                 v = None
         if f == "cwd":
             v = v or None
@@ -320,13 +320,15 @@ def merge_action(cur, n: dict) -> dict:
     return {"type": n["type"], **{k: x for k, x in base.items() if k != "type"}}
 
 
-def action_summary(a) -> str:
-    n = normalize_action(a)
+def action_summary(a, default_preset: str = DEFAULT_PRESET) -> str:
+    n = normalize_action(a, default_preset)
     t = n["type"]
     if t == "none":
         return ""
     if t == "arrange":
-        return f"tidy ({n['preset']})" if n.get("preset") else "tidy windows"
+        if n.get("preset"):
+            return f"tidy ({n['preset']})"
+        return f"tidy ({default_preset})" if default_preset != DEFAULT_PRESET else "tidy windows"
     if t == "snap":
         return "snap " + str(n.get("direction", "?"))
     if t == "keys":
@@ -549,8 +551,9 @@ class ConfigDoc:
                 if cur == v:
                     continue
             elif f == "action":
-                n = normalize_action(v)
-                if normalize_action(cur) == n:
+                default_preset = self.default_preset_name()
+                n = normalize_action(v, default_preset)
+                if normalize_action(cur, default_preset) == n:
                     continue
                 v = None if n["type"] == "none" else merge_action(cur, n)
             elif f == "apps":
@@ -590,7 +593,7 @@ class ConfigDoc:
         e = self.get_key(name)
         color = e.get("color")
         return not (e.get("label") or e.get("trigger") or e.get("apps")
-                    or normalize_action(e.get("action"))["type"] != "none"
+                    or normalize_action(e.get("action"), self.default_preset_name())["type"] != "none"
                     or (color is not None and color != [0, 0, 0]))
 
     def clear_key(self, name: str) -> bool:
@@ -650,9 +653,10 @@ class ConfigDoc:
     def get_action(self, name: str, app: str | None = None) -> dict:
         """Normalized action of the default (app=None) or of one app."""
         e = self.get_key(name)
+        default_preset = self.default_preset_name()
         if app is None:
-            return normalize_action(e.get("action"))
-        return normalize_action(self.get_apps(name).get(app))
+            return normalize_action(e.get("action"), default_preset)
+        return normalize_action(self.get_apps(name).get(app), default_preset)
 
     def set_action(self, name: str, app: str | None, action: dict) -> bool:
         if app is None:
@@ -660,8 +664,9 @@ class ConfigDoc:
         apps = self.get_apps(name)
         if app not in apps:
             raise KeyError(app)
-        n = normalize_action(action)
-        if normalize_action(apps[app]) == n:
+        default_preset = self.default_preset_name()
+        n = normalize_action(action, default_preset)
+        if normalize_action(apps[app], default_preset) == n:
             return False
         apps[app] = merge_action(apps[app], n)  # {"type": "none"} is kept: "nothing in this app"
         return self.update_key(name, apps=apps)
@@ -703,7 +708,8 @@ class ConfigDoc:
     def key_summary(self, name: str) -> dict:
         e = self.get_key(name)
         return {"label": e.get("label") or "", "color": self.key_color(name),
-                "trigger": e.get("trigger") or "", "action": normalize_action(e.get("action")),
+                "trigger": e.get("trigger") or "",
+                "action": normalize_action(e.get("action"), self.default_preset_name()),
                 "apps": list(self.get_apps(name))}
 
     # -- triggers
@@ -760,7 +766,8 @@ class ConfigDoc:
         colors[state] = list(color)
         return True
 
-    # -- arrange.slots and presets: monitor -> layout id -> zone index (string) -> program
+    # -- arrange.slots and presets: monitor -> layout id -> zone index (string) -> program,
+    #    or {"program", "priority": "low"} for a tile other windows may cover
     def _arrange(self, create: bool = False) -> dict:
         arrange = self.data.get("arrange")
         if arrange is None:
@@ -784,31 +791,40 @@ class ConfigDoc:
             raise ConfigError("'arrange.presets' is not an object; fix it in the file first.")
         return presets
 
+    def default_preset_name(self) -> str:
+        return macros.default_preset_name(self._arrange())
+
+    def is_default_preset(self, preset: str | None) -> bool:
+        return not preset or (preset == self.default_preset_name() and preset not in self._presets())
+
     def _preset_container(self, preset: str | None = None, create: bool = False) -> dict:
-        if not preset or preset == DEFAULT_PRESET:
+        if not preset:
             return self._arrange(create=create)
         presets = self._presets(create=create)
-        if preset not in presets:
-            if not create:
-                return {}
-            raise ConfigError(f"Unknown layout preset {preset!r}.")
-        entry = presets[preset]
-        if not isinstance(entry, dict):
-            raise ConfigError(f"'arrange.presets.{preset}' is not an object.")
-        return entry
+        if preset in presets:
+            entry = presets[preset]
+            if not isinstance(entry, dict):
+                raise ConfigError(f"'arrange.presets.{preset}' is not an object.")
+            return entry
+        if preset == self.default_preset_name():
+            return self._arrange(create=create)
+        if not create:
+            return {}
+        raise ConfigError(f"Unknown layout preset {preset!r}.")
 
     def list_presets(self) -> list[str]:
-        return [DEFAULT_PRESET] + [str(k) for k in self._presets()]
+        return [self.default_preset_name()] + [str(k) for k in self._presets()]
 
     def preset_exists(self, preset: str | None) -> bool:
-        return not preset or preset == DEFAULT_PRESET or preset in self._presets()
+        return not preset or preset == self.default_preset_name() or preset in self._presets()
 
     def _validate_preset_name(self, name: str, ignore: str | None = None) -> str:
         t = (name or "").strip()
         if not t:
             raise ValueError("enter a preset name")
-        if t.lower() == DEFAULT_PRESET.lower():
-            raise ValueError(f"{DEFAULT_PRESET!r} is reserved for the main layout")
+        default_name = self.default_preset_name()
+        if ignore != default_name and t.lower() == default_name.lower():
+            raise ValueError(f"{default_name!r} is already used by the main layout")
         for existing in self._presets():
             if existing != ignore and existing.lower() == t.lower():
                 raise ValueError(f"preset {existing!r} already exists")
@@ -841,11 +857,26 @@ class ConfigDoc:
                         yield f"{key_name} ({app_name})", aa
 
     def preset_users(self, preset: str) -> list[str]:
+        if self.is_default_preset(preset):
+            return [who for who, a in self._iter_arrange_actions()
+                    if not a.get("preset") or a.get("preset") == preset]
         return [who for who, a in self._iter_arrange_actions() if a.get("preset") == preset]
 
     def rename_preset(self, old: str, new: str) -> str:
-        if not old or old == DEFAULT_PRESET:
-            raise ValueError(f"can't rename {DEFAULT_PRESET!r}")
+        if self.is_default_preset(old):
+            default_name = self.default_preset_name()
+            t = self._validate_preset_name(new, ignore=default_name)
+            if t == default_name:
+                return t
+            arrange = self._arrange(create=(t != DEFAULT_PRESET))
+            if t == DEFAULT_PRESET:
+                arrange.pop("default_name", None)
+            else:
+                arrange["default_name"] = t
+            for _who, a in self._iter_arrange_actions():
+                if a.get("preset") == old:
+                    a.pop("preset", None)
+            return t
         presets = self._presets()
         if old not in presets:
             raise KeyError(old)
@@ -861,9 +892,29 @@ class ConfigDoc:
         return t
 
     def delete_preset(self, name: str, reset_keys: bool = True) -> bool:
-        if not name or name == DEFAULT_PRESET:
-            return False
         presets = self._presets()
+        if self.is_default_preset(name):
+            if not presets:
+                return False
+            new_default, entry = next(iter(presets.items()))
+            del presets[new_default]
+            arrange = self._arrange(create=True)
+            if not presets:
+                arrange.pop("presets", None)
+            for k in ("slots", "layouts"):
+                arrange.pop(k, None)
+            if isinstance(entry, dict):
+                for k, v in entry.items():
+                    arrange[k] = v
+            if new_default == DEFAULT_PRESET:
+                arrange.pop("default_name", None)
+            else:
+                arrange["default_name"] = new_default
+            if reset_keys:
+                for _who, a in self._iter_arrange_actions():
+                    if a.get("preset") in (name, new_default):
+                        a.pop("preset", None)
+            return True
         if name not in presets:
             return False
         del presets[name]
@@ -885,20 +936,46 @@ class ConfigDoc:
                 return {}
             slots = box["slots"] = {}
         if not isinstance(slots, dict):
-            where = "arrange.slots" if not preset or preset == DEFAULT_PRESET else f"arrange.presets.{preset}.slots"
+            where = "arrange.slots" if self.is_default_preset(preset) else f"arrange.presets.{preset}.slots"
             raise ConfigError(f"{where!r} is not an object; fix it in the file first.")
         return slots
 
-    def get_slots(self, monitor: str, layout_id: str, preset: str | None = None) -> dict[int, str]:
-        """zone index (0-based) -> program for one monitor and layout."""
+    def _slot_zones(self, monitor: str, layout_id: str, preset: str | None = None) -> dict:
         layouts = self._slots(preset).get(monitor)
         zones = layouts.get(layout_id) if isinstance(layouts, dict) else None
+        return zones if isinstance(zones, dict) else {}
+
+    def get_slots(self, monitor: str, layout_id: str, preset: str | None = None) -> dict[int, str]:
+        """zone index (0-based) -> program for one monitor and layout."""
         out: dict[int, str] = {}
-        if isinstance(zones, dict):
-            for k, v in zones.items():
-                if isinstance(k, str) and k.isdigit() and isinstance(v, str) and v.strip():
-                    out[int(k)] = v
+        for k, v in self._slot_zones(monitor, layout_id, preset).items():
+            program, _prio = macros.slot_entry(v)
+            if isinstance(k, str) and k.isdigit() and program.strip():
+                out[int(k)] = program
         return out
+
+    def get_low_slots(self, monitor: str, layout_id: str, preset: str | None = None) -> set[int]:
+        """Zones (0-based) whose program has low priority."""
+        return {z for z in self.get_slots(monitor, layout_id, preset)
+                if self.get_slot_priority(monitor, layout_id, z, preset) == "low"}
+
+    def get_slot_priority(self, monitor: str, layout_id: str, zone: int,
+                          preset: str | None = None) -> str:
+        """'normal' or 'low' ('normal' for an empty tile)."""
+        return macros.slot_entry(self._slot_zones(monitor, layout_id, preset).get(str(zone)))[1]
+
+    def set_slot_priority(self, monitor: str, layout_id: str, zone: int, priority: str,
+                          preset: str | None = None) -> bool:
+        """Low: the program still goes to this tile, but a window that finds no free tile
+        may go on top of it. Only for a tile that has a program."""
+        if priority not in macros.SLOT_PRIORITIES:
+            raise ValueError(f"unknown priority {priority!r}")
+        program = self.get_slot(monitor, layout_id, zone, preset)
+        if program is None or self.get_slot_priority(monitor, layout_id, zone, preset) == priority:
+            return False
+        zones = self._slot_zones(monitor, layout_id, preset)
+        zones[str(zone)] = program if priority == "normal" else {"program": program, "priority": priority}
+        return True
 
     def get_slot(self, monitor: str, layout_id: str, zone: int,
                  preset: str | None = None) -> str | None:
@@ -912,6 +989,7 @@ class ConfigDoc:
         if self.get_slot(monitor, layout_id, zone, preset) == program:
             return False
         key = str(zone)
+        priority = self.get_slot_priority(monitor, layout_id, zone, preset)
         if program is None:
             slots = self._slots(preset)
             layouts = slots.get(monitor)
@@ -933,8 +1011,33 @@ class ConfigDoc:
         zones = layouts.setdefault(layout_id, {})
         if not isinstance(zones, dict):
             raise ConfigError(f"'slots.{monitor}' has a malformed layout entry.")
-        zones[key] = program
+        zones[key] = program if priority == "normal" else {"program": program, "priority": priority}
         return True
+
+    def _put_slot(self, tile: tuple, entry: tuple, preset: str | None) -> bool:
+        """Give a tile (monitor, layout id, zone) a (program or None, priority) entry."""
+        program, priority = entry
+        changed = self.set_slot(*tile, program, preset)
+        if program is not None:
+            changed |= self.set_slot_priority(*tile, priority, preset)
+        return changed
+
+    def move_slot(self, src: tuple, dst: tuple, preset: str | None = None,
+                  copy: bool = False) -> bool:
+        """Drag and drop between tiles, each (monitor, layout id, zone): `dst` gets `src`'s
+        program and priority, and `src` gets what `dst` had (a swap; an empty `dst` makes
+        it a move). With `copy`, `src` keeps its own. Nothing happens for an empty `src`."""
+        def entry(tile):
+            return (self.get_slot(*tile, preset), self.get_slot_priority(*tile, preset))
+        if tuple(src) == tuple(dst):
+            return False
+        moved, replaced = entry(src), entry(dst)
+        if moved[0] is None:
+            return False
+        changed = self._put_slot(dst, moved, preset)
+        if not copy:
+            changed |= self._put_slot(src, replaced, preset)
+        return changed
 
     def clear_layout_slots(self, monitor: str, layout_id: str,
                            preset: str | None = None) -> int:
@@ -987,7 +1090,7 @@ class ConfigDoc:
                 if isinstance(layouts, dict):
                     for zones in layouts.values():
                         if isinstance(zones, dict):
-                            found += [v for v in zones.values() if isinstance(v, str)]
+                            found += [p for p in (macros.slot_entry(v)[0] for v in zones.values()) if p]
         arrange = self.data.get("arrange")
         for r in (arrange.get("rules") if isinstance(arrange, dict) else None) or []:
             if isinstance(r, dict) and isinstance(r.get("process"), str):
@@ -1121,12 +1224,13 @@ class DaemonClient:
     def reload(self) -> Reply:
         return self._call("POST", "/reload", {})
 
-    def arrange(self, dry_run: bool = False, preset: str | None = None) -> Reply:
+    def arrange(self, dry_run: bool = False, preset: str | None = None,
+                default_preset: str = DEFAULT_PRESET) -> Reply:
         """Tidy windows (or just plan it). Can take a few seconds."""
         payload: dict[str, Any] = {}
         if dry_run:
             payload["dry_run"] = True
-        if preset and preset != DEFAULT_PRESET:
+        if preset and preset != default_preset:
             payload["preset"] = preset
         return self._call("POST", "/arrange", payload, timeout=30)
 

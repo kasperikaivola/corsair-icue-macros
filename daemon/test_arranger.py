@@ -85,6 +85,18 @@ class ResolveConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             arranger.resolve_config(self.BASE, "Missing")
 
+    def test_renamed_default_layout_and_reused_default_preset_name(self):
+        cfg = {
+            **self.BASE,
+            "default_name": "Main",
+            "presets": {**self.BASE["presets"], "Default": {"slots": {"SAM0BC9": {"{a}": {"0": "alt.exe"}}}}},
+        }
+        self.assertIs(arranger.resolve_config(cfg), cfg)
+        self.assertIs(arranger.resolve_config(cfg, "Main"), cfg)
+        reused = arranger.resolve_config(cfg, "Default")
+        self.assertEqual(reused["slots"], {"SAM0BC9": {"{a}": {"0": "alt.exe"}}})
+        self.assertNotIn("default_name", reused)
+
 
 class ActiveWindowSnapTests(unittest.TestCase):
     def setUp(self):
@@ -128,7 +140,7 @@ class ActiveWindowSnapTests(unittest.TestCase):
         self.assertIs(host_w2, active)
         self.assertEqual(p_w2.mon, self.m2)
 
-    def test_active_window_on_fully_pinned_monitor_stacks_on_current_monitor(self):
+    def test_active_window_on_fully_pinned_monitor_covers_nearest_slot(self):
         w1 = make_win(2, "pin1.exe", self.m2, (-2000, 0, -1000, 1000), z=1, current=(0,))
         w2 = make_win(3, "pin2.exe", self.m2, (-1000, 0, 0, 1000), z=2, current=(1,))
         active = make_win(1, "fg.exe", self.m2, (-900, 100, -100, 900),
@@ -139,8 +151,21 @@ class ActiveWindowSnapTests(unittest.TestCase):
         }
         arranger.plan([self.m1, self.m2], [active, w1, w2], cfg)
         p, host = arranger.resolve(active)
-        self.assertIs(p.mon, self.m2)
-        self.assertIs(host, w2)
+        self.assertIsNone(host)  # never behind another window
+        self.assertEqual((p.mon, p.zones), (self.m2, (1,)))
+        self.assertIs(arranger.resolve(w2)[1], active)
+
+    def test_active_window_is_never_covered_by_higher_priority_window(self):
+        full = [make_win(10 + i, f"f{i}.exe", m, m.zones[z], z=2 + i, current=(z,))
+                for i, (m, z) in enumerate([(self.m1, 0), (self.m1, 1), (self.m2, 0)])]
+        active = make_win(1, "fg.exe", self.m2, (-1000, 0, 0, 1000), z=0, current=(1,),
+                          active=True, priority=10)
+        vip = make_win(2, "vip.exe", self.m2, (-900, 100, -100, 900), z=1, priority=99,
+                       minimized=True, visible=False)
+        arranger.plan([self.m1, self.m2], [active, vip, *full], self.cfg)
+        self.assertIsNone(arranger.resolve(active)[1])
+        self.assertIsNotNone(active.target)
+        self.assertIsNotNone(arranger.resolve(vip)[0])
 
     def test_active_window_on_ignored_monitor_moves_to_managed_monitor(self):
         ignored = make_monitor("PHL01EA", (2000, 0, 4000, 1000),
@@ -159,6 +184,72 @@ class ActiveWindowSnapTests(unittest.TestCase):
         arranger.plan([self.m1, m_vert], [active], {"fill_order": ["SAM0BC9", "DELD070"]})
         self.assertIs(active.target.mon, m_vert)
         self.assertTrue(active.target.maximize)
+
+
+class LowSlotTests(unittest.TestCase):
+    def setUp(self):
+        self.m1 = make_monitor("SAM0BC9", (0, 0, 2000, 1000),
+                               [(0, 0, 1000, 1000), (1000, 0, 2000, 1000)])
+
+    def test_slot_entry_accepts_both_forms(self):
+        self.assertEqual(arranger.slot_entry("a.exe"), ("a.exe", False))
+        self.assertEqual(arranger.slot_entry({"program": "a.exe", "priority": "low"}), ("a.exe", True))
+        self.assertEqual(arranger.slot_entry({"program": "a.exe", "priority": "normal"}), ("a.exe", False))
+
+    def _plan(self, priority: str):
+        tidal = make_win(1, "tidal.exe", self.m1, (100, 100, 800, 800), z=2)
+        code = make_win(2, "code.exe", self.m1, (1100, 100, 1800, 800), z=3)
+        extra = make_win(3, "notes.exe", self.m1, (300, 300, 900, 900), z=4,
+                         minimized=True, visible=False, priority=10)
+        slot = {"program": "tidal.exe", "priority": priority} if priority else "tidal.exe"
+        cfg = {"fill_order": ["SAM0BC9"],
+               "slots": {"SAM0BC9": {"{a}": {"0": slot, "1": "code.exe"}}}}
+        arranger.plan([self.m1], [tidal, code, extra], cfg)
+        return tidal, code, extra
+
+    def test_low_slot_still_gets_its_program(self):
+        tidal, code, _extra = self._plan("low")
+        self.assertEqual(arranger.resolve(code)[0].zones, (1,))
+        self.assertEqual(arranger.resolve(tidal)[0].zones, (0,))
+
+    def test_overflow_window_covers_low_slot(self):
+        tidal, _code, extra = self._plan("low")
+        p, host = arranger.resolve(extra)
+        self.assertIsNone(host)
+        self.assertEqual(p.zones, (0,))
+        self.assertIs(arranger.resolve(tidal)[1], extra)
+
+    def test_overflow_window_goes_behind_normal_slot(self):
+        tidal, code, extra = self._plan("")
+        self.assertIsNone(arranger.resolve(tidal)[1])
+        self.assertIsNone(arranger.resolve(code)[1])
+        self.assertIsNotNone(arranger.resolve(extra)[1])
+
+    def test_overflow_fills_low_slot_before_covering_any_tile_window(self):
+        # zones: 0 low slot (glm), 1 Any tile held by telegram; three windows that don't fit
+        m = make_monitor("SAM0BC9", (0, 0, 3000, 1000),
+                         [(0, 0, 1000, 1000), (1000, 0, 2000, 1000), (2000, 0, 3000, 1000)])
+        cfg = {"fill_order": ["SAM0BC9"], "slots": {"SAM0BC9": {"{a}": {
+            "0": {"program": "glm.exe", "priority": "low"}, "2": "notes.exe"}}}}
+        glm = make_win(1, "glm.exe", m, m.zones[0], z=5, current=(0,))
+        tg = make_win(2, "telegram.exe", m, m.zones[1], z=6, current=(1,))
+        notes = make_win(3, "notes.exe", m, m.zones[2], z=7, current=(2,))
+        extra = [make_win(10 + i, f"x{i}.exe", m, (100, 100, 500, 500), z=i,
+                          minimized=True, visible=False) for i in range(3)]
+        arranger.plan([m], [glm, tg, notes, *extra], cfg)
+        self.assertIsNone(arranger.resolve(tg)[1])  # nothing covers telegram
+        self.assertIs(arranger.resolve(glm)[1], extra[0])  # the first one covers glm
+        self.assertIsNone(arranger.resolve(extra[0])[1])
+        hosts = sorted(arranger.resolve(w)[1].hwnd for w in extra[1:])
+        self.assertEqual(hosts, [2, 10])  # the rest spread behind the front windows
+
+    def test_normal_slots_get_the_first_windows(self):
+        one = make_win(1, "tidal.exe", self.m1, (100, 100, 800, 800), z=2, minimized=True, visible=False)
+        cfg = {"fill_order": ["SAM0BC9"], "slots": {"SAM0BC9": {"{a}": {
+            "0": {"program": "tidal.exe", "priority": "low"}, "1": "tidal.exe"}}}}
+        arranger.plan([self.m1], [one], cfg)
+        self.assertEqual(one.target.zones, (1,))
+        self.assertFalse(one.low)
 
 
 class MinimizedWindowTests(unittest.TestCase):
@@ -267,6 +358,177 @@ class MinimizedWindowTests(unittest.TestCase):
         self.assertFalse(mini.visible)
         self.assertIsNone(mini.current)
         self.assertEqual(mini.frame, (1100, 100, 1800, 800))
+
+
+class AnyTileDistributionAndCycleTests(unittest.TestCase):
+    def setUp(self):
+        self.m1 = make_monitor("SAM0BC9", (0, 0, 2000, 1000),
+                               [(0, 0, 1000, 1000), (1000, 0, 2000, 1000)])
+        self.m2 = make_monitor("DEL4080", (-2000, 0, 0, 1000),
+                               [(-2000, 0, -1000, 1000), (-1000, 0, 0, 1000)])
+
+    @staticmethod
+    def _buckets(wins: list[arranger.Win]) -> dict[tuple[str, tuple[int, ...]], list[arranger.Win]]:
+        """Group windows by resolved (monitor name, zones), ordered front-to-back."""
+        groups: dict[tuple[str, tuple[int, ...]], list[arranger.Win]] = {}
+        holders = [w for w in wins if w.target is not None]
+        for h in holders:
+            key = (h.target.mon.name, h.target.zones)
+            chain = [h]
+            cur = h
+            while True:
+                nxt = next((w for w in wins if w.under is cur), None)
+                if nxt is None:
+                    break
+                chain.append(nxt)
+                cur = nxt
+            groups[key] = chain
+        return groups
+
+    def test_overflow_distributes_evenly_across_any_tiles_only(self):
+        # m1 has 1 marked slot (zone 0: code.exe) + 1 Any tile (zone 1).
+        # m2 has 1 marked slot (zone 0: term.exe) + 1 Any tile (zone 1).
+        cfg = {
+            "fill_order": ["SAM0BC9", "DEL4080"],
+            "slots": {
+                "SAM0BC9": {"{a}": {"0": "code.exe"}},
+                "DEL4080": {"{a}": {"0": "term.exe"}},
+            },
+        }
+        code = make_win(1, "code.exe", self.m1, self.m1.zones[0], z=0, current=(0,))
+        term = make_win(2, "term.exe", self.m2, self.m2.zones[0], z=1, current=(0,))
+        # 5 unslotted windows (3 share the same process name to ensure they still balance across Any tiles)
+        extras = [
+            make_win(10, "chrome.exe", self.m1, self.m1.zones[1], z=2, current=(1,)),
+            make_win(11, "chrome.exe", self.m2, self.m2.zones[1], z=3, current=(1,)),
+            make_win(12, "chrome.exe", self.m1, (100, 100, 500, 500), z=4, minimized=True, visible=False),
+            make_win(13, "slack.exe", self.m1, (100, 100, 500, 500), z=5, minimized=True, visible=False),
+            make_win(14, "discord.exe", self.m1, (100, 100, 500, 500), z=6, minimized=True, visible=False),
+        ]
+        wins = [code, term, *extras]
+        arranger.plan([self.m1, self.m2], wins, cfg)
+        buckets = self._buckets(wins)
+        # Marked slots keep only their pinned window
+        self.assertEqual(buckets[("SAM0BC9", (0,))], [code])
+        self.assertEqual(buckets[("DEL4080", (0,))], [term])
+        # The 5 unslotted windows distribute 3 and 2 across the 2 Any tiles
+        sizes = sorted(len(buckets[k]) for k in (("SAM0BC9", (1,)), ("DEL4080", (1,))))
+        self.assertEqual(sizes, [2, 3])
+
+    def test_rebalances_existing_uneven_stack_across_any_tiles(self):
+        cfg = {
+            "fill_order": ["SAM0BC9", "DEL4080"],
+            "slots": {"SAM0BC9": {"{a}": {"0": "code.exe"}}, "DEL4080": {"{a}": {"0": "term.exe"}}},
+        }
+        code = make_win(1, "code.exe", self.m1, self.m1.zones[0], z=0, current=(0,))
+        term = make_win(2, "term.exe", self.m2, self.m2.zones[0], z=1, current=(0,))
+        # All 3 hidden windows are currently stacked behind m1 zone 1 while m2 zone 1 has 0 behind it
+        a = make_win(10, "a.exe", self.m1, self.m1.zones[1], z=2, current=(1,))
+        b = make_win(11, "b.exe", self.m2, self.m2.zones[1], z=3, current=(1,))
+        c = make_win(12, "c.exe", self.m1, self.m1.zones[1], z=4, current=(1,), visible=False)
+        d = make_win(13, "d.exe", self.m1, self.m1.zones[1], z=5, current=(1,), visible=False)
+        e = make_win(14, "e.exe", self.m1, self.m1.zones[1], z=6, current=(1,), visible=False)
+        wins = [code, term, a, b, c, d, e]
+        arranger.plan([self.m1, self.m2], wins, cfg)
+        buckets = self._buckets(wins)
+        sizes = sorted(len(buckets[k]) for k in (("SAM0BC9", (1,)), ("DEL4080", (1,))))
+        self.assertEqual(sizes, [2, 3])
+
+    def test_extra_instance_of_slotted_program_uses_any_tile_not_marked_slot(self):
+        cfg = {
+            "fill_order": ["SAM0BC9"],
+            "slots": {"SAM0BC9": {"{a}": {"0": "code.exe"}}},
+        }
+        c1 = make_win(1, "code.exe", self.m1, self.m1.zones[0], z=0, current=(0,))
+        a1 = make_win(2, "notes.exe", self.m1, self.m1.zones[1], z=1, current=(1,))
+        c2 = make_win(3, "code.exe", self.m1, (100, 100, 500, 500), z=2, minimized=True, visible=False)
+        arranger.plan([self.m1], [c1, a1, c2], cfg)
+        self.assertIsNone(arranger.resolve(c1)[1])
+        self.assertEqual(arranger.resolve(c2), (a1.target, a1))
+
+    def test_empty_marked_slot_not_chosen_for_overflow_when_any_tile_exists(self):
+        # zone 0 is marked for missing app code.exe; zone 1 is Any.
+        cfg = {
+            "fill_order": ["SAM0BC9"],
+            "slots": {"SAM0BC9": {"{a}": {"0": "code.exe"}}},
+        }
+        w1 = make_win(1, "a.exe", self.m1, self.m1.zones[0], z=0, current=(0,))
+        w2 = make_win(2, "b.exe", self.m1, self.m1.zones[1], z=1, current=(1,))
+        w3 = make_win(3, "c.exe", self.m1, (100, 100, 500, 500), z=2, minimized=True, visible=False)
+        arranger.plan([self.m1], [w1, w2, w3], cfg)
+        self.assertEqual(arranger.resolve(w3), (w2.target, w2))
+
+    def _press(self, layout: dict, cfg: dict, cycle: bool, procs: dict[int, str],
+               mons: dict[str, arranger.Monitor]) -> dict:
+        """One arrange press on a desktop given as {(monitor, zones): [hwnd front-to-back]};
+        returns the planned desktop in the same form."""
+        wins, z = [], 0
+        for (mon, zones), stack in layout.items():
+            m = mons[mon]
+            for i, h in enumerate(stack):
+                wins.append(make_win(h, procs[h], m, m.placement_rect(zones), z=z,
+                                     current=zones, visible=(i == 0)))
+                z += 1
+        arranger.plan(list(mons.values()), wins, cfg, cycle=cycle)
+        return {k: [w.hwnd for w in v] for k, v in self._buckets(wins).items()}
+
+    def test_cycle_rotates_windows_of_the_same_program_only(self):
+        # zone 0 is explorer's slot, zone 1 an Any tile with notes in front and
+        # two more explorer windows behind it
+        cfg = {"fill_order": ["SAM0BC9"], "slots": {"SAM0BC9": {"{a}": {"0": "explorer.exe"}}}}
+        procs = {1: "explorer.exe", 2: "notes.exe", 3: "explorer.exe", 4: "explorer.exe"}
+        mons = {"SAM0BC9": self.m1}
+        desk = {("SAM0BC9", (0,)): [1], ("SAM0BC9", (1,)): [2, 3, 4]}
+        first = self._press(desk, cfg, False, procs, mons)
+        self.assertEqual(first, desk)  # the first press only tidies
+        seen = []
+        for _ in range(3):
+            desk = self._press(desk, cfg, True, procs, mons)
+            self.assertEqual(desk[("SAM0BC9", (1,))][0], 2)  # notes stays in front
+            seen.append(desk[("SAM0BC9", (0,))][0])
+        self.assertEqual(seen, [4, 3, 1])  # each explorer window comes forward in turn
+
+    def test_cycle_leaves_a_stack_of_different_programs_alone(self):
+        cfg = {"fill_order": ["SAM0BC9"], "slots": {"SAM0BC9": {"{a}": {"0": "pinned.exe"}}}}
+        procs = {1: "pinned.exe", 10: "a.exe", 11: "b.exe", 12: "c.exe"}
+        desk = {("SAM0BC9", (0,)): [1], ("SAM0BC9", (1,)): [10, 11, 12]}
+        self.assertEqual(self._press(desk, cfg, True, procs, {"SAM0BC9": self.m1}), desk)
+
+    def test_cycle_swaps_one_programs_windows_across_monitors(self):
+        cfg = {"fill_order": ["SAM0BC9", "DEL4080"],
+               "slots": {"SAM0BC9": {"{a}": {"0": "code.exe", "1": "code.exe"}},
+                         "DEL4080": {"{a}": {"0": "code.exe"}}}}
+        procs = {1: "code.exe", 2: "code.exe", 3: "code.exe", 4: "notes.exe"}
+        mons = {"SAM0BC9": self.m1, "DEL4080": self.m2}
+        desk = {("SAM0BC9", (0,)): [1], ("SAM0BC9", (1,)): [2], ("DEL4080", (0,)): [3],
+                ("DEL4080", (1,)): [4]}
+        after = self._press(desk, cfg, True, procs, mons)
+        # places in monitor order (DEL4080 is on the left): DEL 0, SAM 0, SAM 1
+        self.assertEqual(after, {("DEL4080", (0,)): [2], ("SAM0BC9", (0,)): [3],
+                                 ("SAM0BC9", (1,)): [1], ("DEL4080", (1,)): [4]})
+
+    def test_cycle_focuses_the_window_that_takes_the_active_ones_place(self):
+        cfg = {"fill_order": ["SAM0BC9"], "slots": {"SAM0BC9": {"{a}": {"0": "explorer.exe"}}}}
+        e1 = make_win(10, "explorer.exe", self.m1, self.m1.zones[0], z=0, current=(0,), active=True)
+        n = make_win(11, "notes.exe", self.m1, self.m1.zones[1], z=1, current=(1,))
+        e2 = make_win(12, "explorer.exe", self.m1, self.m1.zones[1], z=2, current=(1,), visible=False)
+        with mock.patch.object(arranger, "load_monitors", return_value=[self.m1]),              mock.patch.object(arranger, "load_windows", return_value=[e1, n, e2]),              mock.patch.object(arranger, "move_window", return_value=True) as move,              mock.patch.object(arranger.user32, "GetForegroundWindow", side_effect=[10, 10]),              mock.patch.object(arranger.user32, "IsIconic", return_value=0),              mock.patch.object(arranger.user32, "SetWindowPos", return_value=1) as swp,              mock.patch.object(arranger.user32, "SetForegroundWindow") as set_fg:
+            arranger.arrange(cfg, dry_run=False, cycle=True)
+        self.assertEqual(sorted(c.args[0].hwnd for c in move.call_args_list), [10, 12])
+        self.assertEqual([(c.args[0], c.args[1]) for c in swp.call_args_list], [(10, 11)])
+        set_fg.assert_called_once_with(12)
+
+    def test_cycle_does_not_bury_newly_snapped_active_floating_window(self):
+        cfg = {"fill_order": ["SAM0BC9"]}
+        active = make_win(10, "new.exe", self.m1, (100, 100, 600, 600),
+                          z=0, current=None, visible=True, active=True)
+        a = make_win(11, "a.exe", self.m1, self.m1.zones[0], z=1, current=(0,))
+        b = make_win(12, "b.exe", self.m1, self.m1.zones[1], z=2, current=(1,))
+        wins = [active, a, b]
+        arranger.plan([self.m1], wins, cfg, cycle=True)
+        # Active window stays on top of the tile it just snapped into
+        self.assertIsNone(arranger.resolve(active)[1])
+        self.assertIs(active.target.mon, self.m1)
 
 
 if __name__ == "__main__":

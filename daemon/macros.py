@@ -154,8 +154,31 @@ def _action_problem(a) -> str | None:
     return None
 
 
+SLOT_PRIORITIES = ("normal", "low")
+DEFAULT_PRESET = "Default"
+
+
+def default_preset_name(arrange: dict | None) -> str:
+    """Display/config name of the base `arrange` profile ('Default' unless renamed)."""
+    if isinstance(arrange, dict):
+        name = arrange.get("default_name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    return DEFAULT_PRESET
+
+
+def slot_entry(value) -> tuple[str, str]:
+    """A slot's value -> (program, priority). Either "x.exe" (normal priority) or
+    {"program": "x.exe", "priority": "low"}. ("", "normal") if malformed."""
+    if isinstance(value, dict):
+        program, prio = value.get("program"), value.get("priority", "normal")
+        return (program if isinstance(program, str) else "",
+                prio if prio in SLOT_PRIORITIES else "normal")
+    return (value if isinstance(value, str) else "", "normal")
+
+
 def _slot_problems(slots, prefix: str = "arrange.slots") -> list[str]:
-    """slots: monitor -> layout id -> zone index -> program."""
+    """slots: monitor -> layout id -> zone index -> program or {"program", "priority"}."""
     if not isinstance(slots, dict):
         return [f"{prefix} must be an object"]
     out = []
@@ -164,11 +187,15 @@ def _slot_problems(slots, prefix: str = "arrange.slots") -> list[str]:
             if not isinstance(zones, dict):
                 out.append(f"{prefix}.{mon}: expected layout -> zone -> program")
                 continue
-            for z, program in zones.items():
+            for z, value in zones.items():
                 if not re.fullmatch(r"\d+", z):
                     out.append(f"{prefix}.{mon}: {z!r} is not a zone number")
+                program = value.get("program") if isinstance(value, dict) else value
                 if not isinstance(program, str) or not program.strip() or re.search(r"[\\/]", program):
                     out.append(f"{prefix}.{mon} zone {z}: program must be a file name")
+                if isinstance(value, dict) and value.get("priority", "normal") not in SLOT_PRIORITIES:
+                    out.append(f"{prefix}.{mon} zone {z}: priority must be "
+                               + " or ".join(SLOT_PRIORITIES))
     return out
 
 
@@ -182,7 +209,7 @@ def _layouts_problems(layouts, prefix: str) -> list[str]:
     return out
 
 
-def _preset_problems(presets) -> list[str]:
+def _preset_problems(presets, default_name: str = DEFAULT_PRESET) -> list[str]:
     if not isinstance(presets, dict):
         return ["arrange.presets must be an object"]
     out = []
@@ -192,8 +219,8 @@ def _preset_problems(presets) -> list[str]:
             out.append("arrange.presets: preset name must be non-empty text")
             continue
         low = name.strip().lower()
-        if low == "default":
-            out.append("arrange.presets: 'Default' is reserved for the main layout")
+        if low == default_name.lower():
+            out.append(f"arrange.presets: {name!r} is reserved for the main layout")
         if low in seen_lower:
             out.append(f"arrange.presets: duplicate preset name {name!r}")
         seen_lower.add(low)
@@ -251,14 +278,23 @@ def validate_config(cfg) -> list[str]:
         return out + ["keys must be an object"]
     seen: dict[tuple[int, int], str] = {}
     arrange = cfg.get("arrange", {})
+    default_name = DEFAULT_PRESET
     if not isinstance(arrange, dict):
         out.append("arrange must be an object")
     else:
+        if "default_name" in arrange and arrange["default_name"] is not None:
+            dn = arrange["default_name"]
+            if not isinstance(dn, str) or not dn.strip():
+                out.append("arrange.default_name: must be non-empty text")
+            else:
+                default_name = dn.strip()
         out += _slot_problems(arrange.get("slots", {}))
+        if "cycle_window_s" in arrange and not _is_num(arrange["cycle_window_s"], 0, 3600):
+            out.append("arrange.cycle_window_s: must be a number from 0 to 3600")
         if "layouts" in arrange:
             out += _layouts_problems(arrange["layouts"], "arrange.layouts")
         if "presets" in arrange:
-            out += _preset_problems(arrange["presets"])
+            out += _preset_problems(arrange["presets"], default_name)
     legacy = arrange.get("hotkey") if isinstance(arrange, dict) else None
     if legacy:
         try:
@@ -276,6 +312,8 @@ def validate_config(cfg) -> list[str]:
             out.append(f"{name}: label must be text")
         if k.get("color") is not None and not is_color(k["color"]):
             out.append(f"{name}: color must be three whole numbers from 0 to 255")
+        if not isinstance(k.get("needs_report", False), bool):
+            out.append(f"{name}: needs_report must be true or false")
         actions = [("", k.get("action"))]
         apps = k.get("apps") or {}
         if isinstance(apps, dict):
@@ -289,9 +327,11 @@ def validate_config(cfg) -> list[str]:
                 out.append(f"{name}{where}: {problem}")
             elif isinstance(a, dict) and a.get("type") == "arrange":
                 preset = a.get("preset")
-                if isinstance(preset, str) and preset.strip() and preset.strip().lower() != "default":
+                if isinstance(preset, str) and preset.strip():
+                    p = preset.strip()
                     presets = arrange.get("presets") if isinstance(arrange, dict) else None
-                    if not isinstance(presets, dict) or preset not in presets:
+                    is_preset = isinstance(presets, dict) and p in presets
+                    if not is_preset and p.lower() != default_name.lower():
                         out.append(f"{name}{where}: unknown layout preset {preset!r}")
         combo = k.get("trigger")
         if not combo:

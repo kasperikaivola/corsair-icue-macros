@@ -8,15 +8,25 @@ Clients (the VS Code extension, scripts, CI pollers, ...) drive it over a tiny
 localhost HTTP API:
 
     POST /led    {"key": "G10", "state": "running"}            -> set one key
+                 {"key": "G10", "state": "running", "window": "w1"}
+                                                               -> only while that window
+                                                                  is in front
                  {"key": 10, "state": "failed", "color": [255, 0, 128]}
                  {"key": 10, "preview": [255, 0, 128]}    -> show a color for a few
                  {"key": 10, "preview": null}                seconds / stop showing it
     POST /clear                                                -> all keys idle
+    POST /context {"id": "w1", "app": "Code.exe",              -> which keys have something
+                   "keys": {"G10": true, "G9": false},            to do in that window
+                   "focused": true, "gained": true}               (and: it is in front)
+                  {"id": "w1", "keys": null}                   -> forget the window
+    GET  /context                                              -> windows, and what is dark
     POST /arrange {"dry_run": false}                           -> tidy windows (arranger.py)
     POST /reload                                               -> re-read config.json
     POST /macro {"key": "G1"}                                  -> run a key's action
     POST /quit                                                 -> shut the daemon down
-    GET  /state                                                -> current states
+    POST /restart                                              -> check the code on disk, then
+                                                                  restart on it (keeps admin)
+    GET  /state                                               -> current states
     GET  /health                                               -> session info
 
 States: idle | running | success | failed | active  (see README.md)
@@ -36,9 +46,10 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -64,9 +75,27 @@ import volume
 
 log = logging.getLogger("gkeys")
 
+# a private handle, so these argument types don't affect other users of user32
+_get_ancestor = ctypes.WinDLL("user32").GetAncestor
+_get_ancestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+_get_ancestor.restype = ctypes.c_void_p
+
 STATES = ("idle", "running", "success", "failed", "active")
 MAX_GKEY = 20  # SDK defines G1..G20; the original K95 RGB has 18
 PREVIEW_S = 10.0  # a color preview ends by itself unless it is sent again
+GA_ROOTOWNER = 3  # a dialog counts as the window that owns it
+INIT_RETRY_S = 2.0  # connected but no keyboard yet (iCUE still starting): try again
+STALL_S = 15.0  # render loop silent this long -> log where every thread is
+
+
+def thread_stacks() -> str:
+    """Python stacks of all threads, for logging (a hung DLL call shows its caller)."""
+    names = {t.ident: t.name for t in threading.enumerate()}
+    out = []
+    for ident, frame in sys._current_frames().items():
+        out.append(f"--- thread {names.get(ident, ident)}:\n"
+                   + "".join(traceback.format_stack(frame)))
+    return "\n".join(out)
 
 
 def gkey_luid(n: int) -> int:
@@ -86,8 +115,17 @@ def parse_key(raw) -> int:
 @dataclass
 class KeyState:
     state: str = "idle"
-    since: float = 0.0
+    since: float | None = 0.0  # None: starts when the key first shows it
     color: tuple[int, int, int] | None = None  # per-request override
+
+
+@dataclass
+class Window:
+    """What a program's window has reported about the keys."""
+
+    app: str = ""  # program file name, lower case
+    keys: dict[int, bool] = field(default_factory=dict)  # has something to do
+    states: dict[int, KeyState] = field(default_factory=dict)
 
 
 class Lights:
@@ -98,6 +136,12 @@ class Lights:
         self.keys: dict[int, KeyState] = {}
         self.base: dict[int, tuple[int, int, int]] = {}  # resting colors
         self.previews: dict[int, tuple[tuple[int, ...], float]] = {}  # color, expiry
+        self.foreground = ""  # program in front, lower case
+        self._hwnd = None  # the window in front, `foreground` is its program
+        self.windows: dict[str, Window] = {}  # by the id a window reports itself with
+        self.bound: dict[int, str] = {}  # window handle -> that id
+        self.app_only: dict[int, set[str]] = {}  # keys that only do something in these
+        self.needs_report: set[int] = set()  # off unless the front window says otherwise
         self._touched: set[int] = set()  # keys to keep sending, so they can be handed back
         self._apply_base(cfg)
         self.device_id: str | None = None
@@ -111,6 +155,9 @@ class Lights:
         self._needs_init = threading.Event()
         self._needs_apply = threading.Event()
         self._stop = threading.Event()
+        self._beat = time.monotonic()  # the render loop's last turn
+        self._retry_at: float | None = None  # when to look for the keyboard again
+        self._missing_logged = False  # "No keyboard found" once per connection
 
     # ---- SDK session -----------------------------------------------------
 
@@ -119,6 +166,40 @@ class Lights:
         if err != CorsairError.CE_Success:
             log.error("CorsairConnect failed: %s", err)
         threading.Thread(target=self._render_loop, name="render", daemon=True).start()
+        threading.Thread(target=self._watchdog, name="watchdog", daemon=True).start()
+
+    def _watchdog(self, poll_s: float = 5.0, stall_s: float = STALL_S) -> None:
+        """After resuming from sleep, CorsairGetDevices can block for hours after the
+        session reconnects. Ending the session releases it (it returns CE_NotConnected),
+        so a stuck render loop gets a fresh session; the reconnect then re-inits."""
+        reported, last_reset = False, None
+        while not self._stop.wait(poll_s):
+            now = time.monotonic()
+            stalled = now - self._beat
+            if stalled <= stall_s:
+                if reported:
+                    reported, last_reset = False, None
+                    log.info("Render loop running again")
+                continue
+            if not reported:
+                reported = True
+                log.error("Render loop stuck for %.0f s (iCUE session %s):\n%s",
+                          stalled, self.session_state, thread_stacks())
+            if last_reset is None or now - last_reset > max(stall_s, 60.0):
+                last_reset = now
+                self._reconnect()
+
+    def _reconnect(self) -> None:
+        log.warning("Reconnecting to iCUE to release the stuck call")
+        # see stop(): the wrapper drops its callback before CorsairDisconnect
+        self._handlers.append(getattr(self.sdk, "session_state_changed_event_handler", None))
+        try:
+            self.sdk.disconnect()
+            err = self.sdk.connect(self._on_session_state)
+            if err != CorsairError.CE_Success:
+                log.error("CorsairConnect failed: %s", err)
+        except Exception:  # noqa: BLE001 - try again on the next stall
+            log.exception("Reconnecting failed")
 
     def stop(self) -> None:
         self._stop.set()
@@ -138,10 +219,12 @@ class Lights:
         self.session_state = int(evt.state.value)
         log.info("iCUE session: %s", evt.state)
         if self.session_state == CorsairSessionState.CSS_Connected:
+            self._missing_logged = False
             self._needs_init.set()
         else:
             self.device_id = None
             self.macro_keys = False
+            self._retry_at = None
 
     def _on_event(self, evt) -> None:
         # Runs on an SDK thread: only queue it.
@@ -189,8 +272,15 @@ class Lights:
             CorsairDeviceFilter(device_type_mask=CorsairDeviceType.CDT_Keyboard)
         )
         if err != CorsairError.CE_Success or not devices:
-            log.warning("No keyboard found (err=%s)", err)
+            # Right after iCUE (re)starts it lists no devices for a while.
+            if not self._missing_logged:
+                log.warning("No keyboard found (err=%s); retrying every %g s",
+                            err, INIT_RETRY_S)
+                self._missing_logged = True
+            if self.session_state == CorsairSessionState.CSS_Connected:
+                self._retry_at = time.monotonic() + INIT_RETRY_S
             return
+        self._retry_at = None
         want = self.cfg.get("device_model_contains", "").lower()
         dev = next((d for d in devices if want in d.model.lower()), devices[0])
 
@@ -215,7 +305,15 @@ class Lights:
     def _apply_base(self, cfg: dict) -> None:
         self.base = {parse_key(n): tuple(k["color"])
                      for n, k in cfg.get("keys", {}).items() if k.get("color") is not None}
-        self._touched |= self.base.keys()
+        self.app_only = {}
+        self.needs_report = {parse_key(n) for n, k in cfg.get("keys", {}).items()
+                             if k.get("needs_report")}
+        for name, k in cfg.get("keys", {}).items():
+            apps = {app.lower() for app, a in (k.get("apps") or {}).items()
+                    if (a or {}).get("type", "none") != "none"}
+            if apps and (k.get("action") or {}).get("type", "none") == "none":
+                self.app_only[parse_key(name)] = apps
+        self._touched |= self.base.keys() | self.app_only.keys() | self.needs_report
 
     def reconfigure(self, cfg: dict) -> None:
         with self.lock:
@@ -223,14 +321,24 @@ class Lights:
             self._apply_base(cfg)
         self._needs_apply.set()
 
-    def set_state(self, n: int, state: str, color=None) -> None:
+    def set_state(self, n: int, state: str, color=None, window: str | None = None) -> None:
+        """Without a window the state shows whatever is in front; with one, only while
+        that window is."""
         if state not in STATES:
             raise ValueError(f"unknown state {state!r}; expected one of {STATES}")
+        color = tuple(color) if color else None
         with self.lock:
-            self.keys[n] = KeyState(
-                state, time.monotonic(), tuple(color) if color else None
-            )
-        log.info("G%d -> %s", n, state)
+            if window is None:
+                self.keys[n] = KeyState(state, time.monotonic(), color)
+            else:
+                states = self.windows.setdefault(window, Window()).states
+                if state == "idle":
+                    states.pop(n, None)
+                else:
+                    # a success isn't used up while nobody is looking at its window
+                    states[n] = KeyState(state, None, color)
+                self._touched.add(n)
+        log.info("G%d -> %s%s", n, state, f" (window {window[:8]})" if window else "")
 
     def set_preview(self, n: int, color) -> None:
         """Show `color` on a key over whatever it is doing; None ends it. The key's
@@ -241,6 +349,47 @@ class Lights:
             else:
                 self.previews[n] = (tuple(color), time.monotonic() + PREVIEW_S)
             self._touched.add(n)
+
+    def report(self, window: str, app: str, keys: dict[int, bool],
+               focused: bool = False, gained: bool = False) -> None:
+        """A window says which keys have something to do in it. If it says it has focus,
+        remember that the window in front is this one.
+
+        `gained` marks the moment of getting focus and may take over a window handle.
+        A repeated report may only claim an unknown one: it can arrive just after the
+        user has switched to another window."""
+        hwnd, program = self._front_window() if focused else (0, "")
+        with self.lock:
+            if not (window in self.windows and self.windows[window].app):
+                log.info("Window %s (%s) is reporting its keys", window[:8], app)
+            entry = self.windows.setdefault(window, Window())
+            entry.app, entry.keys = app.lower(), dict(keys)
+            self._touched |= keys.keys()
+            if hwnd and program == entry.app and (gained or hwnd not in self.bound):
+                self.bound = {h: i for h, i in self.bound.items() if i != window}
+                self.bound[hwnd] = window
+
+    def drop_window(self, window: str) -> None:
+        """A window closed: forget what it reported."""
+        with self.lock:
+            self.windows.pop(window, None)
+            self.bound = {h: i for h, i in self.bound.items() if i != window}
+
+    def context_snapshot(self) -> dict:
+        with self.lock:
+            return {
+                "foreground": self.foreground,
+                "front": self.bound.get(self._hwnd),
+                "windows": {
+                    window: {
+                        "app": w.app,
+                        "keys": {f"G{n}": usable for n, usable in sorted(w.keys.items())},
+                        "states": {f"G{n}": k.state for n, k in sorted(w.states.items())
+                                   if k.state != "idle"},
+                    } for window, w in self.windows.items()},
+                "dark": [f"G{n}" for n in sorted(self._touched)
+                         if not self._usable(n) and self._state(n).state == "idle"],
+            }
 
     def flash(self, key, state: str) -> None:
         try:
@@ -257,6 +406,8 @@ class Lights:
         with self.lock:
             for n in self.keys:
                 self.keys[n] = KeyState("idle", now)
+            for w in self.windows.values():
+                w.states.clear()
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -264,15 +415,57 @@ class Lights:
 
     # ---- rendering -------------------------------------------------------
 
+    def _front(self) -> Window | None:
+        """The report of the window in front, if it has made one."""
+        return self.windows.get(self.bound.get(self._hwnd))
+
+    def _usable(self, n: int) -> bool:
+        """Whether pressing the key would do something right now, as far as we know."""
+        front = self._front()
+        if front and n in front.keys:
+            return front.keys[n]
+        if n in self.needs_report:
+            return False
+        apps = self.app_only.get(n)
+        return apps is None or self.foreground in apps
+
+    def _state(self, n: int) -> KeyState:
+        """What the key shows: the front window's state, else the one for all windows."""
+        front = self._front()
+        if front:
+            mine = front.states.get(n)
+            if mine and mine.state != "idle":  # a faded success stays behind as idle
+                return mine
+        return self.keys.get(n) or KeyState()
+
+    def _front_window(self) -> tuple[int, str]:
+        """Handle and program of the window in front; (0, "") while windows switch."""
+        hwnd = arranger.user32.GetForegroundWindow()
+        if not hwnd:
+            return 0, ""
+        hwnd = _get_ancestor(hwnd, GA_ROOTOWNER) or hwnd
+        if hwnd == self._hwnd:
+            return hwnd, self.foreground
+        return hwnd, arranger.process_name(hwnd).lower()
+
+    def _watch_foreground(self) -> None:
+        hwnd, program = self._front_window()
+        if hwnd:
+            with self.lock:
+                self._hwnd, self.foreground = hwnd, program
+
     def _color_for(self, n: int, ks: KeyState, now: float):
         """Return (r, g, b, a) for a key. a=0 hands the key back to iCUE."""
         if preview := self.previews.get(n):
             if now < preview[1]:
                 return (*preview[0], 255)
             del self.previews[n]
-        rest = self.base.get(n)
+        # a key with nothing to do is switched off; status states still show on it
+        rest = self.base.get(n) if self._usable(n) else (0, 0, 0)
         resting = (*rest, 255) if rest is not None else (0, 0, 0, 0)
         c = self.cfg
+        if ks.since is None:
+            ks.since = now
         elapsed = now - ks.since
         base = ks.color or tuple(c["colors"].get(ks.state, (0, 0, 0)))
 
@@ -298,39 +491,53 @@ class Lights:
         return (*base, 255)
 
     def _render_loop(self) -> None:
-        idle = KeyState()
         while not self._stop.is_set():
             frame = 1 / float(self.cfg.get("fps", 30))
-            start = time.monotonic()
-            if self._needs_init.is_set():
-                self._needs_init.clear()
-                try:
-                    self._init_device()
-                except Exception:  # noqa: BLE001
-                    log.exception("Device init failed")
-                self._needs_apply.set()
-            if self.device_id and self._needs_apply.is_set():
-                self._needs_apply.clear()
-                try:
-                    self._apply_settings()
-                except Exception:  # noqa: BLE001
-                    log.exception("Applying settings failed")
-
-            if self.device_id:
-                with self.lock:
-                    leds = []
-                    self._touched |= self.keys.keys()
-                    for n in sorted(self._touched):
-                        if self.available and n not in self.available:
-                            continue
-                        r, g, b, a = self._color_for(n, self.keys.get(n, idle), start)
-                        leds.append(CorsairLedColor(id=gkey_luid(n), r=r, g=g, b=b, a=a))
-                if leds:
-                    err = self.sdk.set_led_colors(self.device_id, leds)
-                    if err != CorsairError.CE_Success:
-                        log.debug("set_led_colors: %s", err)
-
+            start = self._beat = time.monotonic()
+            try:
+                self._frame(start)
+            except Exception:  # noqa: BLE001 - the loop must outlive any one frame
+                log.exception("Render frame failed")
+                frame = 1.0  # don't flood the log if it keeps failing
             self._stop.wait(max(0.0, frame - (time.monotonic() - start)))
+
+    def _frame(self, start: float) -> None:
+        if self._retry_at is not None and start >= self._retry_at:
+            self._retry_at = None
+            self._needs_init.set()
+        if self._needs_init.is_set():
+            self._needs_init.clear()
+            try:
+                self._init_device()
+            except Exception:  # noqa: BLE001
+                log.exception("Device init failed")
+            self._needs_apply.set()
+        if self.device_id and self._needs_apply.is_set():
+            self._needs_apply.clear()
+            try:
+                self._apply_settings()
+            except Exception:  # noqa: BLE001
+                log.exception("Applying settings failed")
+
+        device_id = self.device_id  # the SDK thread may clear it meanwhile
+        if not device_id:
+            return
+        try:
+            self._watch_foreground()
+        except OSError:
+            log.debug("foreground window unreadable", exc_info=True)
+        with self.lock:
+            leds = []
+            self._touched |= self.keys.keys()
+            for n in sorted(self._touched):
+                if self.available and n not in self.available:
+                    continue
+                r, g, b, a = self._color_for(n, self._state(n), start)
+                leds.append(CorsairLedColor(id=gkey_luid(n), r=r, g=g, b=b, a=a))
+        if leds:
+            err = self.sdk.set_led_colors(device_id, leds)
+            if err != CorsairError.CE_Success:
+                log.debug("set_led_colors: %s", err)
 
 
 # ---- window arranging ----------------------------------------------------
@@ -343,11 +550,12 @@ class Arrange:
         self.cfg, self.lights = cfg, lights
         self.lock = threading.Lock()
 
-    def __call__(self, dry_run: bool = False, preset: str | None = None) -> dict:
+    def __call__(self, dry_run: bool = False, preset: str | None = None,
+                 cycle: bool = False) -> dict:
         if not self.lock.acquire(blocking=False):
             return {"error": "already arranging"}
         try:
-            result = arranger.arrange(self.cfg, dry_run, preset=preset)
+            result = arranger.arrange(self.cfg, dry_run, preset=preset, cycle=cycle)
         except Exception as e:  # noqa: BLE001 - e.g. FancyZones files missing
             log.exception("arrange failed")
             result = {"error": str(e)}
@@ -362,6 +570,15 @@ class Arrange:
 # ---- macros and config ---------------------------------------------------
 
 
+CYCLE_WINDOW_S = 15.0
+
+
+def arrange_cycle_window(cfg: dict) -> float:
+    """Seconds after an arrange press during which the same key rotates instead."""
+    v = (cfg.get("arrange") or {}).get("cycle_window_s", CYCLE_WINDOW_S)
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else CYCLE_WINDOW_S
+
+
 class App:
     """Ties config, lights, arranger and macros together."""
 
@@ -372,6 +589,32 @@ class App:
         self.hotkeys = macros.Hotkeys(self.on_hotkey)
         self.wheel = volume.VolumeWheel()
         self._reload_lock = threading.Lock()
+        self._arrange_cycle_lock = threading.Lock()
+        # (key, preset) of the last arrange press and when it finished, for repeat presses
+        self._last_arrange: tuple[tuple[str, str | None], float] | None = None
+        # How to start this daemon again (see successor_command); None = can't restart.
+        self.successor: list[str] | None = None
+        self.successor_cwd: str | None = None
+        self.restart_requested = False
+
+    def check_successor(self) -> None:
+        """Run the successor's --check, so a broken edit never replaces a working daemon."""
+        if not self.successor:
+            raise RuntimeError("this daemon can't restart itself")
+        cmd = [*self.successor, "--check"]
+        exe = Path(cmd[0])
+        if exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").exists():
+            cmd[0] = str(exe.with_name("python.exe"))  # pythonw would lose the traceback
+        try:
+            r = subprocess.run(cmd, cwd=self.successor_cwd,
+                               capture_output=True, text=True, timeout=60,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+        except subprocess.TimeoutExpired as e:
+            raise RuntimeError("the new code's check did not finish") from e
+        if r.returncode:
+            out = (r.stderr or r.stdout or "").strip().splitlines()
+            raise RuntimeError("the new code fails its check (exit code %d)%s" % (
+                r.returncode, ":\n" + "\n".join(out[-15:]) if out else ""))
 
     def start(self) -> None:
         self.lights.start()
@@ -413,22 +656,49 @@ class App:
             if cfg.get("volume_wheel") != old.get("volume_wheel"):
                 self.wheel.configure(cfg.get("volume_wheel"))
             self.arrange.cfg = cfg.get("arrange", {})
+            self.clear_arrange_cycle()
             warnings += self.apply_hotkeys()
             log.info("Config reloaded")
             return {"ok": True, "warnings": warnings}
 
+    def clear_arrange_cycle(self) -> None:
+        with self._arrange_cycle_lock:
+            self._last_arrange = None
+
+    def _run_arrange_key(self, key_name: str, preset: str | None) -> None:
+        """The first press tidies; pressing the same key again soon after (within
+        arrange.cycle_window_s of the last press) rotates windows of the same program."""
+        token = (key_name, preset or None)
+        window = arrange_cycle_window(self.cfg)
+        with self._arrange_cycle_lock:
+            last = self._last_arrange
+            cycle = (last is not None and last[0] == token
+                     and time.monotonic() - last[1] <= window)
+        result = self.arrange(preset=preset, cycle=cycle)
+        if "error" in result:
+            self.clear_arrange_cycle()
+            raise RuntimeError(result["error"])
+        with self._arrange_cycle_lock:
+            self._last_arrange = (token, time.monotonic())
+
     def run_macro(self, name: str, app: str | None) -> bool:
         action = macros.action_for(self.cfg.get("keys", {}).get(name, {}), app)
-        if action.get("type", "none") == "none":
+        t = action.get("type", "none")
+        if t == "none":
             return False
-        log.info("%s: running %s (app: %s)", name, action["type"], app)
+        log.info("%s: running %s (app: %s)", name, t, app)
+        if t == "arrange":
+            preset = action.get("preset")
+            self._run_arrange_key(name, preset if preset else None)
+            return True
+        self.clear_arrange_cycle()
         macros.run_action(action, self.arrange)
         return True
 
     def on_hotkey(self, name: str) -> None:
         try:
             if name == "arrange":
-                self.arrange()
+                self._run_arrange_key("arrange", None)
             else:
                 self.run_macro(name, arranger.foreground_process())
         except Exception as e:  # noqa: BLE001 - a bad macro must not kill the daemon
@@ -465,6 +735,8 @@ def make_handler(app: App):
         def do_GET(self):
             if self.path == "/state":
                 return self._send(200, lights.snapshot())
+            if self.path == "/context":
+                return self._send(200, lights.context_snapshot())
             if self.path == "/health":
                 return self._send(200, {
                     "session": int(lights.session_state),
@@ -474,13 +746,14 @@ def make_handler(app: App):
                     "macro_keys": lights.macro_keys,
                     "volume_wheel": app.wheel.active,
                     "elevated": is_elevated(),
+                    "pid": os.getpid(),
                 })
             self._send(404, {"error": "not found"})
 
         def do_POST(self):
             try:
                 # A web page could POST here; browsers always add Origin, our clients don't.
-                guarded = ("/macro", "/reload", "/arrange", "/quit")
+                guarded = ("/macro", "/reload", "/arrange", "/quit", "/restart")
                 if self.path in guarded and self.headers.get("origin"):
                     return self._send(403, {"error": "not allowed from a browser"})
                 length = int(self.headers.get("content-length") or 0)
@@ -490,6 +763,13 @@ def make_handler(app: App):
                     self._send(200, {"ok": True})
                     self.server.shutdown()  # fine here: not the serve_forever thread
                     return None
+                if self.path == "/restart":
+                    log.info("Restart requested")
+                    app.check_successor()  # raises, and this daemon keeps running
+                    app.restart_requested = True
+                    self._send(200, {"ok": True, "pid": os.getpid()})
+                    self.server.shutdown()  # main() starts the successor once stopped
+                    return None
                 if self.path == "/led":
                     n = parse_key(body["key"])
                     if "preview" in body:
@@ -498,7 +778,26 @@ def make_handler(app: App):
                             raise ValueError("preview must be [r, g, b] or null")
                         lights.set_preview(n, color)
                     else:
-                        lights.set_state(n, body["state"], body.get("color"))
+                        window = body.get("window")
+                        if window is not None and not (isinstance(window, str) and window):
+                            raise ValueError("window must be text")
+                        lights.set_state(n, body["state"], body.get("color"), window)
+                    return self._send(200, {"ok": True})
+                if self.path == "/context":
+                    window, keys = body["id"], body["keys"]
+                    if not isinstance(window, str) or not window:
+                        raise ValueError("id must be text")
+                    if keys is None:
+                        lights.drop_window(window)
+                    else:
+                        if not isinstance(body["app"], str) or not body["app"]:
+                            raise ValueError("app must be a program file name")
+                        if not (isinstance(keys, dict)
+                                and all(isinstance(v, bool) for v in keys.values())):
+                            raise ValueError("keys must map G-keys to true or false, or be null")
+                        lights.report(window, body["app"],
+                                      {parse_key(n): v for n, v in keys.items()},
+                                      body.get("focused") is True, body.get("gained") is True)
                     return self._send(200, {"ok": True})
                 if self.path == "/reload":
                     return self._send(200, app.reload())
@@ -511,7 +810,13 @@ def make_handler(app: App):
                     preset = body.get("preset")
                     if preset is not None and not isinstance(preset, str):
                         raise ValueError("preset must be text")
-                    result = arrange(bool(body.get("dry_run")), preset=preset or None)
+                    dry_run = bool(body.get("dry_run"))
+                    if body.get("cycle"):
+                        result = arrange(dry_run, preset=preset or None, cycle=True)
+                    else:
+                        result = arrange(dry_run, preset=preset or None)
+                    if not dry_run and "error" not in result:
+                        app.clear_arrange_cycle()
                     return self._send(500 if "error" in result else 200, result)
                 if self.path == "/clear":
                     lights.clear()
@@ -531,17 +836,20 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = False
 
 
-def stop_running(config: Path) -> bool:
-    """Ask the daemon on the configured port to quit and wait for it. True if none
-    is left listening."""
+def _address(config: Path) -> tuple[str, int]:
     host, port = "127.0.0.1", 47800
     try:
         cfg = json.loads(config.read_text(encoding="utf-8"))
         host, port = cfg.get("host", host), int(cfg.get("port", port))
     except (OSError, ValueError, AttributeError, TypeError):
         pass  # an unreadable config must not keep the daemon from being stopped
-    if host == "0.0.0.0":
-        host = "127.0.0.1"
+    return ("127.0.0.1" if host == "0.0.0.0" else host), port
+
+
+def stop_running(config: Path) -> bool:
+    """Ask the daemon on the configured port to quit and wait for it. True if none
+    is left listening."""
+    host, port = _address(config)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     request = urllib.request.Request(f"http://{host}:{port}/quit", data=b"{}", method="POST")
     try:
@@ -560,6 +868,53 @@ def stop_running(config: Path) -> bool:
         time.sleep(0.1)
     log.error("The daemon on port %d did not stop", port)
     return False
+
+
+def restart_running(config: Path, wait_s: float = 20) -> bool:
+    """Have the running daemon restart itself on the code and config on disk, and wait
+    until its successor answers. The successor inherits its admin rights: no UAC prompt."""
+    host, port = _address(config)
+    url = f"http://{host}:{port}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(urllib.request.Request(f"{url}/restart", data=b"{}", method="POST"),
+                         timeout=90) as reply:
+            old = json.loads(reply.read()).get("pid")
+    except urllib.error.HTTPError as e:
+        with e:
+            try:
+                reason = json.loads(e.read()).get("error")
+            except ValueError:
+                reason = None
+        log.error("The daemon did not restart (HTTP %d): %s", e.code, reason or "no reason given")
+        return False
+    except OSError:
+        log.error("No daemon answers on port %d. Start it with scripts\\run-daemon.cmd", port)
+        return False
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        time.sleep(0.25)
+        try:
+            with opener.open(f"{url}/health", timeout=2) as reply:
+                health = json.loads(reply.read())
+        except (OSError, ValueError):
+            continue
+        if health.get("pid") != old:
+            log.info("Restarted (pid %s → %s)%s", old, health.get("pid"),
+                     "" if health.get("elevated") else ", without admin rights")
+            return True
+    log.error("The restarted daemon did not answer within %g s. See its log", wait_s)
+    return False
+
+
+def successor_command(argv: list[str]) -> list[str]:
+    """The command line that starts this daemon again with the same arguments. It
+    already has (or was refused) admin rights, so the copy doesn't ask for them again."""
+    args = [a for a in argv if a not in ("--replace", "--no-elevate")]
+    args += ["--replace", "--no-elevate"]  # --replace waits until the port is free
+    if not app_paths.FROZEN:
+        args = [str(Path(__file__).resolve()), *args]
+    return [sys.executable, *args]
 
 
 def run_demo(lights: Lights) -> None:
@@ -601,6 +956,9 @@ def main() -> None:
     ap.add_argument("--check", action="store_true",
                     help="load the config and the iCUE SDK, then exit without connecting")
     ap.add_argument("--stop", action="store_true", help="stop the running daemon, then exit")
+    ap.add_argument("--restart", action="store_true",
+                    help="have the running daemon restart on the current code and config "
+                         "(keeps its admin rights), wait for it, then exit")
     ap.add_argument("--replace", action="store_true",
                     help="stop the running daemon first, then run")
     ap.add_argument("--autostart", choices=("on", "off"),
@@ -610,6 +968,7 @@ def main() -> None:
     ap.add_argument("--log-file", help="also log to this file (the installed exe always logs)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
+    launch_dir = os.getcwd()  # for a successor: relative paths in the arguments
 
     log_file = args.log_file or (app_paths.log_path() if app_paths.FROZEN else None)
     handlers: list[logging.Handler] = []
@@ -624,6 +983,10 @@ def main() -> None:
         format="%(asctime)s %(levelname)-7s %(message)s",
         handlers=handlers or [logging.NullHandler()],
     )
+    # Windowed builds have no stderr: send uncaught thread errors to the log instead.
+    threading.excepthook = lambda a: log.error(
+        "Thread %s died", a.thread.name if a.thread else "?",
+        exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
 
     if args.autostart:
         try:
@@ -638,6 +1001,8 @@ def main() -> None:
         path = Path(args.config) if args.config else app_paths.config_path()
         if args.stop:
             raise SystemExit(0 if stop_running(path) else 1)
+        if args.restart:
+            raise SystemExit(0 if restart_running(path) else 1)
         cfg = load_config(path)
     except (OSError, ValueError) as e:
         log.error("%s: %s", args.config or "config.json", e)
@@ -665,7 +1030,8 @@ def main() -> None:
         stop_running(path)
 
     app = App(path, cfg)
-    addr = (cfg.get("host", "127.0.0.1"), int(cfg.get("port", 47800)))
+    app.successor, app.successor_cwd = successor_command(sys.argv[1:]), launch_dir
+    addr =(cfg.get("host", "127.0.0.1"), int(cfg.get("port", 47800)))
     try:
         server = Server(addr, make_handler(app))
     except OSError as e:
@@ -685,6 +1051,15 @@ def main() -> None:
     finally:
         server.server_close()
         app.stop()
+    if app.restart_requested:
+        # A child gets this process's token: still elevated, no UAC prompt.
+        log.info("Starting the successor: %s", subprocess.list2cmdline(app.successor))
+        try:
+            subprocess.Popen(app.successor, cwd=app.successor_cwd, close_fds=True,
+                             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+        except OSError as e:
+            log.error("Could not start the successor: %s", e)
+            raise SystemExit(1) from e
 
 
 if __name__ == "__main__":

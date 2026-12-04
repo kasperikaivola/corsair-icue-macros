@@ -11,10 +11,13 @@ from __future__ import annotations
 import argparse
 import copy
 import ctypes
+import ctypes.wintypes as wt
+import hashlib
 import os
 import subprocess
 import sys
 import threading
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -594,7 +597,10 @@ class Editor(QWidget):
         layout.addWidget(label(
             "Give a FancyZones tile a priority program: when you tidy, that program's windows "
             "always go to its tile, even if they are visible somewhere else. Click a tile (or "
-            "use the arrow keys and Tab), then choose the program. Scroll to zoom the map.",
+            "use the arrow keys and Tab), then choose the program. Drag a tile onto another to "
+            "swap their programs (hold Ctrl to copy). Scroll to zoom the map. "
+            "A low-priority tile still gets its program, but when every tile is taken, another "
+            "window goes on top of it.",
             "muted", wrap=True))
         self.preset_box = QComboBox()
         self.preset_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -608,7 +614,7 @@ class Editor(QWidget):
                                   self.preset_new_btn, self.preset_dup_btn,
                                   self.preset_ren_btn, self.preset_del_btn))
         self.view = LayoutView(self.theme, self.select_tile, self.move_tile, self.step_tile,
-                               self.on_view_focus)
+                               self.on_view_focus, self.drop_tile)
         layout.addWidget(self.view, 1)
 
         box = QGroupBox("Selected tile")
@@ -635,6 +641,16 @@ class Editor(QWidget):
         self.tile_clear_btn = button("Clear tile", self.clear_tile)
         self.mon_clear_btn = button("Clear monitor", self.clear_monitor)
         inner.addLayout(flow_row(label("Priority program"), self.prog_box, self.prog_browse))
+        self.slot_prio_lbl = label("Priority")
+        self.slot_prio_box = QComboBox()
+        self.slot_prio_box.addItem("Normal", "normal")
+        self.slot_prio_box.addItem("Low (other windows may cover it)", "low")
+        self.slot_prio_box.setToolTip(
+            "Normal: nothing covers this tile's program.\n"
+            "Low: the program still goes to this tile, but when every tile is taken, "
+            "another window goes on top of it.")
+        self.slot_prio_box.activated.connect(lambda _i: self.apply_slot_priority())
+        inner.addLayout(flow_row(self.slot_prio_lbl, self.slot_prio_box))
         inner.addLayout(flow_row(self.tile_clear_btn, self.mon_clear_btn))
         self.tile_usage = label("", "muted", wrap=True)
         inner.addWidget(self.tile_usage)
@@ -781,7 +797,8 @@ class Editor(QWidget):
                 "label": "", "color": None, "trigger": "", "action": {"type": "none"},
                 "apps": []}
             color = s["color"]
-            summary = gm.action_summary(s["action"])
+            default_name = self.doc.default_preset_name() if self.doc else gm.DEFAULT_PRESET
+            summary = gm.action_summary(s["action"], default_name)
             apps = len(s["apps"])
             if apps:
                 summary = (summary + " " if summary else "") + (
@@ -963,14 +980,16 @@ class Editor(QWidget):
 
     def fill_arrange_presets(self, current: str | None = None) -> None:
         """Refresh the preset dropdown on the 'arrange' action page (call with self.loading set)."""
+        default_name = self.doc.default_preset_name() if self.doc else gm.DEFAULT_PRESET
         self.arrange_preset_box.clear()
-        self.arrange_preset_box.addItem("Default (main layout)", None)
-        presets = [p for p in self.doc.list_presets() if p != gm.DEFAULT_PRESET] if self.doc else []
+        self.arrange_preset_box.addItem(f"{default_name} (main layout)", None)
+        presets = self.doc.list_presets()[1:] if self.doc else []
         for p in presets:
             self.arrange_preset_box.addItem(p, p)
-        if current and current != gm.DEFAULT_PRESET and current not in presets:
+        if current and current != default_name and current not in presets:
             self.arrange_preset_box.addItem(f"{current} (missing)", current)
-        idx = self.arrange_preset_box.findData(current if current and current != gm.DEFAULT_PRESET else None)
+        idx = self.arrange_preset_box.findData(
+            None if not current or current == default_name else current)
         self.arrange_preset_box.setCurrentIndex(max(0, idx))
 
     def fill_action(self) -> None:
@@ -1352,9 +1371,10 @@ class Editor(QWidget):
     # ---- window layout --------------------------------------------------------
 
     def fill_presets(self) -> None:
-        presets = self.doc.list_presets() if self.doc else [gm.DEFAULT_PRESET]
+        default_name = self.doc.default_preset_name() if self.doc else gm.DEFAULT_PRESET
+        presets = self.doc.list_presets() if self.doc else [default_name]
         if self.sel_preset not in presets:
-            self.sel_preset = gm.DEFAULT_PRESET
+            self.sel_preset = default_name
         was = self.loading
         self.loading = True
         try:
@@ -1424,14 +1444,15 @@ class Editor(QWidget):
         name = self._ask_preset_name(
             "Duplicate preset",
             f"Name for the copy of '{src}':",
-            f"{src} copy" if src != gm.DEFAULT_PRESET else f"Layout {len(self.doc.list_presets()) + 1}",
+            f"Layout {len(self.doc.list_presets()) + 1}" if self.doc.is_default_preset(src)
+            else f"{src} copy",
             copy_from=src)
         if name:
             self.sel_preset = name
             self._after_preset_change(f"Duplicated '{src}' as '{name}'.")
 
     def rename_preset(self) -> None:
-        if not self.doc or self.sel_preset == gm.DEFAULT_PRESET:
+        if not self.doc:
             return
         self.apply_program()
         old = self.sel_preset
@@ -1442,18 +1463,24 @@ class Editor(QWidget):
             self._after_preset_change(f"Renamed preset '{old}' to '{name}'.")
 
     def delete_preset(self) -> None:
-        if not self.doc or self.sel_preset == gm.DEFAULT_PRESET:
+        if not self.doc or len(self.doc.list_presets()) <= 1:
             return
         self.apply_program()
         name = self.sel_preset
         users = self.doc.preset_users(name)
-        msg = f"Delete layout preset '{name}'?"
-        if users:
-            msg += f"\n\nKeys using it ({', '.join(users)}) will be reset to Default."
+        if self.doc.is_default_preset(name):
+            next_name = self.doc.list_presets()[1]
+            msg = f"Delete layout preset '{name}'? '{next_name}' will become the main layout."
+            if users:
+                msg += f"\n\nKeys using '{name}' ({', '.join(users)}) will use '{next_name}'."
+        else:
+            msg = f"Delete layout preset '{name}'?"
+            if users:
+                msg += f"\n\nKeys using it ({', '.join(users)}) will be reset to {self.doc.default_preset_name()}."
         if not self.dlg.yesno("Delete preset", msg):
             return
         self.doc.delete_preset(name, reset_keys=True)
-        self.sel_preset = gm.DEFAULT_PRESET
+        self.sel_preset = self.doc.default_preset_name()
         self._after_preset_change(f"Deleted preset '{name}'. Ctrl+Z takes it back.")
 
     def effective_monitors(self) -> list[dict]:
@@ -1512,9 +1539,11 @@ class Editor(QWidget):
         monitors = self.effective_monitors()
         assignments = {m["name"]: self.doc.get_slots(m["name"], m["layout_id"], self.sel_preset)
                        for m in monitors if self.doc and m["layout_id"]}
+        low = {m["name"]: self.doc.get_low_slots(m["name"], m["layout_id"], self.sel_preset)
+               for m in monitors if self.doc and m["layout_id"]}
         message = ("Can't read the layouts." if self.snap_error else
                    "Reading layouts..." if self.snap_loading else "No monitors found.")
-        self.view.set_content(monitors, assignments, self.sel_tile, message)
+        self.view.set_content(monitors, assignments, self.sel_tile, message, low)
 
     # selection
     def select_tile(self, key) -> None:
@@ -1569,6 +1598,8 @@ class Editor(QWidget):
             self.prog_box.clear()
             self.prog_box.addItems(self.program_choices(program))
             self.prog_box.setCurrentText(program or gm.ANY_PROGRAM)
+            self.slot_prio_box.setCurrentIndex(max(0, self.slot_prio_box.findData(
+                meta["priority"] if meta else "normal")))
             self.mon_layout_box.clear()
             if not meta:
                 self.tile_info.setText("No tile selected.")
@@ -1615,12 +1646,13 @@ class Editor(QWidget):
         for w in (self.prog_box, self.prog_browse):
             w.setEnabled(ok)
         self.tile_clear_btn.setEnabled(ok and bool(meta["program"]))
+        self.slot_prio_box.setEnabled(ok and bool(meta["program"]))
         self.mon_clear_btn.setEnabled(
             ok and bool(self.doc.get_slots(meta["mon"]["name"], meta["mon"]["layout_id"], self.sel_preset)))
         self.refresh_btn.setEnabled(not self.snap_loading)
-        named = bool(self.doc) and self.sel_preset != gm.DEFAULT_PRESET
-        self.preset_ren_btn.setEnabled(named)
-        self.preset_del_btn.setEnabled(named)
+        has_doc = bool(self.doc)
+        self.preset_ren_btn.setEnabled(has_doc)
+        self.preset_del_btn.setEnabled(has_doc and len(self.doc.list_presets()) > 1)
 
     # editing
     def apply_monitor_layout(self) -> None:
@@ -1656,6 +1688,43 @@ class Editor(QWidget):
             self.after_edit()
             self.load_tile_editor()
 
+    def apply_slot_priority(self) -> None:
+        meta = self.sel_meta()
+        if self.loading or not self.doc or not meta or not meta["editable"]:
+            return
+        priority = self.slot_prio_box.currentData()
+        self.apply_program()  # a typed name first, so the priority lands on it
+        mon = meta["mon"]
+        try:
+            changed = self.doc.set_slot_priority(mon["name"], mon["layout_id"], meta["idx"],
+                                                 priority, self.sel_preset)
+        except gm.ConfigError as e:
+            self.dlg.error("Can't edit", str(e))
+            return
+        if changed:
+            self.after_edit()
+            self.load_tile_editor()
+
+    def drop_tile(self, src, dst, copy: bool = False) -> None:
+        """A tile dragged onto another: swap their programs, or copy with Ctrl."""
+        self.apply_program()  # a typed name first, so it is what gets dragged
+        a, b = self.view.meta.get(src), self.view.meta.get(dst)
+        if not self.doc or not a or not b or not (a["editable"] and b["editable"]):
+            return
+        try:
+            changed = self.doc.move_slot((a["mon"]["name"], a["mon"]["layout_id"], a["idx"]),
+                                         (b["mon"]["name"], b["mon"]["layout_id"], b["idx"]),
+                                         self.sel_preset, copy)
+        except gm.ConfigError as e:
+            self.dlg.error("Can't edit", str(e))
+            return
+        self.sel_tile = dst
+        if changed:
+            self.after_edit()
+        else:
+            self.draw_layout()
+        self.load_tile_editor()
+
     def browse_slot_program(self) -> None:
         p = self.dlg.openfile("Choose a program", [("Programs", "*.exe"), ("All files", "*.*")])
         name = gm.normalize_program(p)
@@ -1686,7 +1755,8 @@ class Editor(QWidget):
         self.apply_program()
         if not self.doc or self.daemon_level == "down":
             return
-        preset = None if self.sel_preset == gm.DEFAULT_PRESET else self.sel_preset
+        default_name = self.doc.default_preset_name()
+        preset = None if self.doc.is_default_preset(self.sel_preset) else self.sel_preset
         if not dry_run:
             what = f"using preset '{preset}' " if preset else ""
             if not self.dlg.yesno(
@@ -1698,7 +1768,8 @@ class Editor(QWidget):
             if reload is not None and not reload.ok:
                 self.on_tidy(reload, dry_run)
             else:
-                self.bg(lambda: self.client.arrange(dry_run, preset=preset),
+                self.bg(lambda: self.client.arrange(dry_run, preset=preset,
+                                                    default_preset=default_name),
                         lambda r: self.on_tidy(r, dry_run))
 
         if not self.save(then=run):
@@ -1990,6 +2061,51 @@ def _show_errors() -> None:
     sys.excepthook = report
 
 
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_user32.GetPropW.restype = wt.HANDLE
+_user32.GetPropW.argtypes = [wt.HWND, wt.LPCWSTR]
+_user32.SetPropW.restype = wt.BOOL
+_user32.SetPropW.argtypes = [wt.HWND, wt.LPCWSTR, wt.HANDLE]
+_user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+_user32.IsWindow.argtypes = [wt.HWND]
+_WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+_user32.EnumWindows.argtypes = [_WNDENUMPROC, wt.LPARAM]
+WM_CLOSE = 0x0010
+
+
+def instance_mark(config: str) -> str:
+    """Window property that marks an editor of this config file (see --replace)."""
+    key = os.path.normcase(os.path.abspath(config)).encode("utf-8")
+    return "GKeyLightsEditor:" + hashlib.sha1(key).hexdigest()[:16]
+
+
+def editor_windows(config: str) -> list[int]:
+    mark, found = instance_mark(config), []
+
+    def check(hwnd, _lparam):
+        if _user32.GetPropW(hwnd, mark):
+            found.append(hwnd)
+        return True
+
+    _user32.EnumWindows(_WNDENUMPROC(check), 0)
+    return found
+
+
+def close_editors(config: str, timeout: float = 15.0) -> bool:
+    """Ask every open editor of this config to close, as if its close button was clicked
+    (it saves a pending edit first). True once they are gone; False if one is still open,
+    e.g. because it asks whether to drop a change it can't save."""
+    windows = editor_windows(config)
+    for hwnd in windows:
+        _user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+    end = time.monotonic() + timeout
+    while any(_user32.IsWindow(h) for h in windows):
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.1)
+    return True
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="G-key macro and lighting editor")
     ap.add_argument("--config", help="default: config.json next to this file; "
@@ -1999,6 +2115,9 @@ def main(argv=None) -> int:
     ap.add_argument("--smoke-log", help="with --smoke: write the output to this file "
                                         "(the installed exe has no console)")
     ap.add_argument("--settings", help="GUI settings file (default: %%LOCALAPPDATA%%\\gkeys-gui)")
+    ap.add_argument("--replace", action="store_true",
+                    help="close the editors of the same config first (they save), then open; "
+                         "opens nothing if one stays open")
     args = ap.parse_args(argv)
     if args.smoke and (args.smoke_log or not sys.stderr):
         sys.stdout = sys.stderr = open(args.smoke_log or os.devnull, "w", encoding="utf-8")
@@ -2007,6 +2126,8 @@ def main(argv=None) -> int:
     except OSError as e:  # the window then says the config can't be opened
         config = os.path.join(HERE, "config.json")
         print(f"Can't create the config: {e}", file=sys.stderr)
+    if args.replace and not args.smoke and not close_editors(config):
+        return 1  # the old editor is still open, and says why
     if not args.smoke:  # held until exit, so the installer can tell the editor is open
         ctypes.windll.kernel32.CreateMutexW(None, False, EDITOR_MUTEX)
     app = QApplication.instance() or QApplication(sys.argv[:1])
@@ -2022,6 +2143,7 @@ def main(argv=None) -> int:
                              traceback.format_exc()[-1500:])
         return 1
     editor.show()
+    _user32.SetPropW(int(editor.winId()), instance_mark(config), 1)
     code = app.exec()
     dispose(editor)
     return code

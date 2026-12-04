@@ -20,15 +20,24 @@ function Get-DaemonProcess {
     })
 }
 
+function Test-Listening {
+    [bool](Get-NetTCPConnection -State Listen -LocalPort $cfg.port -ErrorAction SilentlyContinue)
+}
+
 $python = Join-Path $venv 'Scripts\python.exe'
+# An elevated daemon's command line is hidden from this (unelevated) script, so it may
+# not be found by Get-DaemonProcess. Asking over HTTP (/quit) works either way.
+$listening = Test-Listening
 $running = Get-DaemonProcess
-if ($running) {
+if ($listening -or $running) {
     Write-Host 'Stopping running daemon...'
     if (Test-Path $python) {
-        & $python $script --stop | Out-Null
+        & $python $script --stop 2>&1 | Out-Null
     }
     Get-DaemonProcess | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    for ($i = 0; $i -lt 20 -and (Get-DaemonProcess); $i++) { Start-Sleep -Milliseconds 250 }
+    for ($i = 0; $i -lt 20 -and ((Get-DaemonProcess) -or (Test-Listening)); $i++) {
+        Start-Sleep -Milliseconds 250
+    }
 } elseif ($Stop) {
     Write-Host 'Daemon is not running.'
 }

@@ -809,6 +809,70 @@ class SlotTests(TempConfig):
         with self.assertRaises(gm.ValidationFailed):
             d.save()
 
+    def test_low_priority_slot(self):
+        d = self.doc()
+        self.assertFalse(d.set_slot_priority(self.M, self.L, 0, "low"))  # empty tile
+        d.set_slot(self.M, self.L, 0, "a.exe")
+        self.assertEqual(d.get_slot_priority(self.M, self.L, 0), "normal")
+        self.assertTrue(d.set_slot_priority(self.M, self.L, 0, "low"))
+        self.assertFalse(d.set_slot_priority(self.M, self.L, 0, "low"))
+        zones = d.data["arrange"]["slots"][self.M][self.L]
+        self.assertEqual(zones, {"0": {"program": "a.exe", "priority": "low"}})
+        self.assertEqual(d.get_slots(self.M, self.L), {0: "a.exe"})
+        self.assertEqual(d.get_low_slots(self.M, self.L), {0})
+        self.assertEqual(d.validate(), [])
+        # a new program keeps the tile's priority
+        self.assertTrue(d.set_slot(self.M, self.L, 0, "b.exe"))
+        self.assertEqual(zones["0"], {"program": "b.exe", "priority": "low"})
+        self.assertIn("b.exe", d.configured_programs())
+        # back to normal is the plain string again
+        self.assertTrue(d.set_slot_priority(self.M, self.L, 0, "normal"))
+        self.assertEqual(zones["0"], "b.exe")
+        # clearing forgets it
+        d.set_slot_priority(self.M, self.L, 0, "low")
+        d.set_slot(self.M, self.L, 0, None)
+        d.set_slot(self.M, self.L, 0, "c.exe")
+        self.assertEqual(d.get_slot_priority(self.M, self.L, 0), "normal")
+        with self.assertRaises(ValueError):
+            d.set_slot_priority(self.M, self.L, 0, "high")
+
+    def test_move_slot(self):
+        d = self.doc()
+        a, b, c = (self.M, self.L, 0), (self.M, self.L, 1), ("OTHER", "x", 2)
+        self.assertFalse(d.move_slot(a, b))  # nothing to drag
+        d.set_slot(*a, "a.exe")
+        d.set_slot_priority(*a, "low")
+        d.set_slot(*b, "b.exe")
+        self.assertFalse(d.move_slot(a, a))
+        # swap keeps each program's priority
+        self.assertTrue(d.move_slot(a, b))
+        self.assertEqual(d.data["arrange"]["slots"][self.M][self.L],
+                         {"0": "b.exe", "1": {"program": "a.exe", "priority": "low"}})
+        # onto an empty tile (another monitor): a move, the source empties
+        self.assertTrue(d.move_slot(b, c))
+        self.assertEqual(d.get_slots(self.M, self.L), {0: "b.exe"})
+        self.assertEqual(d.get_slot(*c), "a.exe")
+        self.assertEqual(d.get_slot_priority(*c), "low")
+        # copy leaves the source alone
+        self.assertTrue(d.move_slot(a, b, copy=True))
+        self.assertEqual(d.get_slots(self.M, self.L), {0: "b.exe", 1: "b.exe"})
+        self.assertFalse(d.move_slot(a, b, copy=True))  # already the same
+        self.assertFalse(d.move_slot(a, b))  # swapping equal entries changes nothing
+        self.assertEqual(d.validate(), [])
+        # per preset
+        d.create_preset("Coding")
+        d.set_slot(*a, "p.exe", "Coding")
+        self.assertTrue(d.move_slot(a, b, "Coding"))
+        self.assertEqual(d.get_slots(self.M, self.L, "Coding"), {1: "p.exe"})
+        self.assertEqual(d.get_slots(self.M, self.L), {0: "b.exe", 1: "b.exe"})
+
+    def test_bad_slot_priority_fails_validation(self):
+        d = self.doc()
+        d.data["arrange"]["slots"] = {self.M: {self.L: {"0": {"program": "a.exe", "priority": "x"}}}}
+        self.assertTrue(any("priority" in p for p in d.validate()))
+        d.data["arrange"]["slots"] = {self.M: {self.L: {"0": {"priority": "low"}}}}
+        self.assertTrue(any("file name" in p for p in d.validate()))
+
     def test_configured_programs(self):
         d = self.doc()
         d.set_slot(self.M, self.L, 0, "slot.exe")
@@ -871,6 +935,35 @@ class SlotTests(TempConfig):
         self.assertEqual(d.get_action("G2"), {"type": "arrange"})
         self.assertNotIn("presets", d.data["arrange"])
         self.assertEqual(d.validate(), [])
+
+        # cannot delete the default layout when it is the only profile
+        self.assertFalse(d.delete_preset("Default"))
+
+        # rename the default layout, reuse "Default" as a named preset, then delete the main one
+        self.assertEqual(d.rename_preset("Default", "Main"), "Main")
+        self.assertEqual(d.list_presets(), ["Main"])
+        self.assertEqual(d.get_slot(self.M, self.L, 0, "Main"), "default.exe")
+        self.assertEqual(gm.action_summary(d.get_action("G2"), d.default_preset_name()), "tidy (Main)")
+        self.assertEqual(d.preset_users("Main"), ["G1", "G2"])
+        self.assertEqual(d.validate(), [])
+
+        # cannot collide with the renamed default layout, but "Default" is now free
+        with self.assertRaises(ValueError):
+            d.create_preset("main")
+        self.assertEqual(d.create_preset("Default"), "Default")
+        d.set_slot(self.M, self.L, 1, "reused.exe", "Default")
+        d.set_action("G3", None, {"type": "arrange", "preset": "Default"})
+        self.assertEqual(d.get_action("G3"), {"type": "arrange", "preset": "Default"})
+        self.assertEqual(d.validate(), [])
+
+        # deleting the main layout promotes the next profile and keeps keys working
+        self.assertTrue(d.delete_preset("Main", reset_keys=True))
+        self.assertEqual(d.list_presets(), ["Default"])
+        self.assertEqual(d.get_slot(self.M, self.L, 1, "Default"), "reused.exe")
+        self.assertIsNone(d.get_slot(self.M, self.L, 0, "Default"))
+        self.assertEqual(d.get_action("G3"), {"type": "arrange"})
+        self.assertEqual(d.validate(), [])
+        self.assertFalse(d.delete_preset("Default"))
 
 
 class GeometryTests(unittest.TestCase):

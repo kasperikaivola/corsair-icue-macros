@@ -1,7 +1,34 @@
-// Optional user settings for the extension (%APPDATA%\Code\User\settings.json).
+// Everything here is optional.
 {
-  // Light these tasks' keys however they're started (Ctrl+Shift+B, Run Task menu, ...).
-  "gkeys.taskKeys": { "build": "G10", "test": "G17", "build & deploy": "G16" },
-  // Show any debug session on G11, even one started with plain F5.
-  "gkeys.debugKey": "G11"
+  // ---- in a project's .vscode/settings.json ----
+
+  // What an action does here. One step, or a list that runs in order and stops at
+  // the first failure. Steps:
+  //   { "task": "label" }                 job: the key breathes, then green or red
+  //   { "task": "label", "keepsRunning": true }    program: solid while it runs
+  //   { "run": "launch configuration" }   without the debugger ("" = Ctrl+F5)
+  //   { "debug": "launch configuration" } with the debugger ("" = F5)
+  //   { "command": "command.id", "args": [] }
+  //   { "action": "other action" }
+  "gkeys.actions": {
+    "build": { "task": "compile" },
+    "run": [ { "action": "build" }, { "run": "App" } ],
+    "debug": [ { "action": "build" }, { "debug": "App" } ],
+    "installer": [ { "action": "build" }, { "task": "make installer" } ],
+    "flash": { "task": "upload firmware" }
+  },
+  // Only what differs from the user setting. "" unassigns a key.
+  "gkeys.keys": { "G8": "flash" },
+
+  // ---- in your user settings.json ----
+
+  // The default, shown for reference:
+  // "gkeys.keys": { "G9": "install", "G10": "build", "G11": "run", "G12": "installer" },
+  // debug has no key by default; to give it one: "gkeys.keys": { "G6": "debug" }
+  // plus a keybinding for that key's combo in daemon/config.json.
+
+  // Light these tasks' keys when started some other way (Ctrl+Shift+B, menu...).
+  "gkeys.taskKeys": { "build": "G10" }
+  // Show debug sessions started with plain F5 on a key (one assigned to debug).
+  // "gkeys.debugKey": "G6"
 }

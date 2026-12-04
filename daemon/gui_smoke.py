@@ -85,8 +85,8 @@ class FakeDaemon:
     def macro(self, key, app=None):
         return self._record("macro", key, app)
 
-    def arrange(self, dry_run=False, preset=None):
-        args = ("arrange", dry_run) if not preset else ("arrange", dry_run, preset)
+    def arrange(self, dry_run=False, preset=None, default_preset=gm.DEFAULT_PRESET):
+        args = ("arrange", dry_run) if not preset or preset == default_preset else ("arrange", dry_run, preset)
         return self._record(*args, data={"actions": [], "moves": 0, "windows": 0})
 
 
@@ -169,10 +169,27 @@ def drag_onto(source, target) -> bool:
     return True
 
 
-def mouse(widget, kind, pos: QPoint, held=Qt.LeftButton) -> None:
+def mouse(widget, kind, pos: QPoint, held=Qt.LeftButton, modifiers=Qt.NoModifier) -> None:
     button = Qt.NoButton if kind == QEvent.MouseMove else Qt.LeftButton
     QApplication.sendEvent(widget, QMouseEvent(
-        kind, QPointF(pos), QPointF(widget.mapToGlobal(pos)), button, held, Qt.NoModifier))
+        kind, QPointF(pos), QPointF(widget.mapToGlobal(pos)), button, held, modifiers))
+
+
+def drag_tile(view, src, dst, modifiers=Qt.NoModifier, cancel: bool = False) -> str:
+    """Drag one layout tile onto another with mouse events; returns the label shown."""
+    def center(key) -> QPoint:
+        x1, y1, x2, y2 = dict(view.tiles)[key]
+        return QPoint(int((x1 + x2) / 2), int((y1 + y2) / 2))
+    start, end = center(src), center(dst)
+    mouse(view, QEvent.MouseButtonPress, start)
+    mouse(view, QEvent.MouseMove, start + QPoint(8, 8), modifiers=modifiers)
+    mouse(view, QEvent.MouseMove, end, modifiers=modifiers)
+    shown = view.drag_label() if view._dragging else ""
+    assert view.grab() is not None
+    if cancel:
+        press(view, Qt.Key_Escape)
+    mouse(view, QEvent.MouseButtonRelease, end, Qt.NoButton, modifiers)
+    return shown
 
 
 def check_mouse(app) -> None:
@@ -345,13 +362,17 @@ def exercise(app, daemon: FakeDaemon) -> None:
     # remove macro via button and Delete key, setting RGB off and LED idle
     rm_key = next((k for k in ("G10", *gm.KEY_NAMES)
                    if k != "G1" and not app.doc.is_key_clear(k)), "G10")
+    # fields the editor doesn't manage (such as needs_report) stay
+    managed = ("label", "color", "trigger", "action", "apps")
+    cleared = {k: v for k, v in original["keys"].get(rm_key, {}).items() if k not in managed}
+    cleared["color"] = [0, 0, 0]
     app.select(rm_key)
     assert app.remove_btn.isEnabled()
     daemon.calls.clear()
     app.remove_btn.click()
     settle()
     pump(0.3)
-    assert disk()["keys"][rm_key] == {"color": [0, 0, 0]}
+    assert disk()["keys"][rm_key] == cleared, disk()["keys"][rm_key]
     assert app.cells[rm_key].fill == "#000000" and not app.remove_btn.isEnabled()
     assert ("reload",) in daemon.calls and ("led", rm_key, "idle") in daemon.calls
     app.undo()
@@ -362,7 +383,7 @@ def exercise(app, daemon: FakeDaemon) -> None:
     press(app.cells[rm_key], Qt.Key_Delete)
     settle()
     pump(0.3)
-    assert disk()["keys"][rm_key] == {"color": [0, 0, 0]} and ("led", rm_key, "idle") in daemon.calls
+    assert disk()["keys"][rm_key] == cleared and ("led", rm_key, "idle") in daemon.calls
     app.undo()
     settle()
     assert disk() == original
@@ -548,7 +569,19 @@ def exercise(app, daemon: FakeDaemon) -> None:
     assign(("PHL01EA", 0), "x.exe")  # ignored monitor: selectable but not editable
     assert not app.sel_meta()["editable"] and not app.prog_box.isEnabled()
     assert app.doc.get_slots("PHL01EA", "{ccc}") == {}
+    app.select_tile(("DEL4080", 0))  # empty tile: no priority to set
+    assert not app.slot_prio_box.isEnabled()
     app.select_tile(("DEL4080", 2))
+    assert app.slot_prio_box.isEnabled() and app.slot_prio_box.currentData() == "normal"
+    app.slot_prio_box.setCurrentIndex(app.slot_prio_box.findData("low"))
+    app.apply_slot_priority()
+    assert app.doc.get_slot_priority("DEL4080", "{aaa}", 2) == "low"
+    assert app.view.meta[("DEL4080", 2)]["priority"] == "low"
+    assert "low priority" in app.view.tooltip_for(("DEL4080", 2))
+    app.select_tile(("DEL4080", 1))
+    assert app.slot_prio_box.currentData() == "normal"
+    app.select_tile(("DEL4080", 2))
+    assert app.slot_prio_box.currentData() == "low"
     app.clear_tile()
     assert app.doc.get_slots("DEL4080", "{aaa}") == {1: "Code - Insiders.exe"}
     assign(("SAM0BC9", 3), "firefox.exe")  # a tiny tile
@@ -558,8 +591,26 @@ def exercise(app, daemon: FakeDaemon) -> None:
     app.dlg.answers["yesno"] = True
     app.clear_monitor()
     assert app.doc.get_slots("SAM0BC9", "{bbb}") == {}
+    # drag and drop between tiles: move, copy (Ctrl), cancel (Esc), not onto an ignored monitor
+    code = "Code - Insiders.exe"
+    assert drag_tile(app.view, ("DEL4080", 1), ("DEL4080", 0)) == f"{code}: move to tile 1"
+    assert app.doc.get_slots("DEL4080", "{aaa}") == {0: code}
+    assert app.sel_tile == ("DEL4080", 0)
+    assert drag_tile(app.view, ("DEL4080", 0), ("SAM0BC9", 1), Qt.ControlModifier) == (
+        f"{code}: copy to tile 2")
+    assert app.doc.get_slot("SAM0BC9", "{bbb}", 1) == code
+    assign(("DEL4080", 2), "firefox.exe")
+    assert drag_tile(app.view, ("DEL4080", 2), ("DEL4080", 0)) == f"firefox.exe: swap with {code}"
+    assert app.doc.get_slots("DEL4080", "{aaa}") == {0: "firefox.exe", 2: code}
+    drag_tile(app.view, ("DEL4080", 0), ("DEL4080", 1), cancel=True)
+    drag_tile(app.view, ("DEL4080", 0), ("PHL01EA", 0))
+    drag_tile(app.view, ("DEL4080", 1), ("DEL4080", 2))  # an empty tile can't be dragged
+    assert app.doc.get_slots("DEL4080", "{aaa}") == {0: "firefox.exe", 2: code}
+    assert app.doc.get_slots("PHL01EA", "{ccc}") == {}
+    assert not app.view._dragging
     settle()
-    assert disk()["arrange"]["slots"]["DEL4080"]["{aaa}"] == {"1": "Code - Insiders.exe"}
+    assert disk()["arrange"]["slots"]["DEL4080"]["{aaa}"] == {"0": "firefox.exe", "2": code}
+    assert disk()["arrange"]["slots"]["SAM0BC9"]["{bbb}"] == {"1": code}
     for dark in (True, False, True):  # redraw in both themes at a few window sizes
         app.set_dark(dark)
         for w, h in ((1000, 700), (1500, 950), (900, 600), (720, 480)):
@@ -595,7 +646,7 @@ def exercise(app, daemon: FakeDaemon) -> None:
     app.on_tidy(gm.Reply(False, 0, None, "daemon not reachable"), False)
     assert "Failed" in app.result.toPlainText()
     daemon.calls.clear()
-    assign(("DEL4080", 0), "firefox.exe")
+    assign(("DEL4080", 0), "Spotify.exe")
     app.tidy(True)  # saves first
     pump(5, until=lambda: ("arrange", True) in daemon.calls)
     names = [c[0] for c in daemon.calls]
@@ -630,10 +681,33 @@ def exercise(app, daemon: FakeDaemon) -> None:
     pump(5, until=lambda: ("arrange", True, "Focus Renamed") in daemon.calls)
     app.dlg.answers["yesno"] = True
     app.delete_preset()
-    assert app.sel_preset == gm.DEFAULT_PRESET
+    assert app.sel_preset == app.doc.default_preset_name()  # 'Default' unless renamed
     assert app.doc.get_action("G2") == {"type": "arrange"}
     app.preset_box.setCurrentIndex(app.preset_box.findData("Focus"))
     app.delete_preset()
+    assert app.preset_ren_btn.isEnabled()
+    assert app.preset_del_btn.isEnabled() == (len(app.doc.list_presets()) > 1)
+
+    # rename the default layout, then delete it so the next profile becomes the main layout
+    app.dlg.answers["text"] = "Main"
+    app.rename_preset()
+    assert app.sel_preset == "Main" and app.doc.default_preset_name() == "Main"
+    assert app.preset_ren_btn.isEnabled()
+    if len(app.doc.list_presets()) == 1:
+        app.dlg.answers["text"] = "Second"
+        app.new_preset()
+        app.preset_box.setCurrentIndex(app.preset_box.findData("Main"))
+    expected_next = app.doc.list_presets()[1]
+    assert app.preset_del_btn.isEnabled()
+    app.delete_preset()
+    assert app.sel_preset == expected_next and app.doc.default_preset_name() == expected_next
+    while len(app.doc.list_presets()) > 1:
+        app.preset_box.setCurrentIndex(app.preset_box.count() - 1)
+        app.delete_preset()
+    assert not app.preset_del_btn.isEnabled() and app.preset_ren_btn.isEnabled()
+    app.dlg.answers["text"] = gm.DEFAULT_PRESET
+    app.rename_preset()
+    assert app.sel_preset == gm.DEFAULT_PRESET
     settle()
     quiet("layout tab")
 
@@ -656,6 +730,32 @@ def exercise(app, daemon: FakeDaemon) -> None:
     assert disk()["keys"]["G3"]["label"] == "Closing" and ("reload",) in daemon.calls
 
 
+def check_replace(gui, config: str) -> None:
+    """--replace finds an editor by its config's window mark and closes it with WM_CLOSE."""
+    from PySide6.QtWidgets import QWidget
+    closed = []
+
+    class Probe(QWidget):
+        def closeEvent(self, event) -> None:
+            closed.append(True)
+            event.accept()
+
+    probe = Probe()
+    probe.setAttribute(Qt.WA_DontShowOnScreen)
+    probe.show()
+    gui._user32.SetPropW(int(probe.winId()), gui.instance_mark(config), 1)
+    try:
+        found = gui.editor_windows(config)
+        assert found == [int(probe.winId())], found
+        assert not gui.editor_windows(config + ".other"), "another config's editor must stay"
+        gui._user32.PostMessageW(found[0], gui.WM_CLOSE, 0, 0)
+        pump(3, until=lambda: closed)
+        assert closed, "WM_CLOSE must reach the editor's closeEvent"
+    finally:
+        probe.deleteLater()
+        pump(0.1)
+
+
 def run(editor_class, config: str, settings: str | None, dispose) -> int:
     errors: list[str] = []
     previous = sys.excepthook
@@ -675,6 +775,7 @@ def run(editor_class, config: str, settings: str | None, dispose) -> int:
         editor.setAttribute(Qt.WA_DontShowOnScreen)
         editor.show()
         exercise(editor, daemon)
+        check_replace(sys.modules[editor_class.__module__], copy_path)
         assert not errors, "".join(errors)
     except Exception:  # noqa: BLE001
         print("".join(errors), file=sys.stderr)

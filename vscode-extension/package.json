@@ -1,22 +1,50 @@
 {
   "name": "gkeys-lights",
   "displayName": "G-Key Lights",
-  "description": "Shows VS Code task and debug status on Corsair G-key lighting via the local gkeys daemon.",
-  "version": "0.1.0",
+  "description": "Runs per-project build, run and debug actions from Corsair G-keys and shows their status on the key lighting.",
+  "version": "0.3.3",
   "publisher": "local",
   "private": true,
   "engines": {
     "vscode": "^1.90.0"
   },
-  "categories": ["Other"],
+  "categories": [
+    "Other"
+  ],
   "main": "./out/extension.js",
-  "activationEvents": ["onStartupFinished"],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "contributes": {
     "commands": [
-      { "command": "gkeys.runTask", "title": "G-Keys: Run Task with Lights" },
-      { "command": "gkeys.startDebugging", "title": "G-Keys: Start Debugging with Lights" },
-      { "command": "gkeys.ping", "title": "G-Keys: Check Daemon Connection" },
-      { "command": "gkeys.clear", "title": "G-Keys: Clear All Key Lights" }
+      {
+        "command": "gkeys.press",
+        "title": "G-Keys: Press a Key"
+      },
+      {
+        "command": "gkeys.stop",
+        "title": "G-Keys: Stop All Key Actions"
+      },
+      {
+        "command": "gkeys.configure",
+        "title": "G-Keys: Show and Change Key Actions"
+      },
+      {
+        "command": "gkeys.ping",
+        "title": "G-Keys: Check Daemon Connection"
+      },
+      {
+        "command": "gkeys.clear",
+        "title": "G-Keys: Clear All Key Lights"
+      },
+      {
+        "command": "gkeys.gitStageAndGenerate",
+        "title": "G-Keys: Stage All & Generate Commit Messages"
+      },
+      {
+        "command": "gkeys.gitCommitAndPush",
+        "title": "G-Keys: Commit & Push All Repos"
+      }
     ],
     "configuration": {
       "title": "G-Key Lights",
@@ -26,21 +54,95 @@
           "default": "http://127.0.0.1:47800",
           "description": "Base URL of the gkeys lighting daemon."
         },
+        "gkeys.keys": {
+          "type": "object",
+          "scope": "resource",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {
+            "G7": "stageAndMessage",
+            "G8": "commitAndPush",
+            "G9": "install",
+            "G10": "build",
+            "G11": "run",
+            "G12": "installer"
+          },
+          "markdownDescription": "G-key to action name. Entries are merged, so a project only lists what differs; `\"\"` unassigns a key. `build`, `run`, `debug`, `stageAndMessage`, `commitAndPush` and `stop` are built in. Any other name (such as `install` or `installer`) runs the task or launch configuration of that name, else asks once what it should do, unless `#gkeys.actions#` defines it."
+        },
+        "gkeys.actions": {
+          "type": "object",
+          "scope": "resource",
+          "default": {},
+          "markdownDescription": "What an action does in this project: one step or a list run in order, e.g. `{ \"installer\": { \"task\": \"build installer\" }, \"run\": [ { \"action\": \"build\" }, { \"run\": \"App\" } ] }`.",
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/step"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/definitions/step"
+                }
+              }
+            ],
+            "definitions": {
+              "step": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "task": {
+                    "type": "string",
+                    "description": "Label of a task."
+                  },
+                  "keepsRunning": {
+                    "type": "boolean",
+                    "description": "The task is a program (server, app): the key stays solid while it runs."
+                  },
+                  "run": {
+                    "type": "string",
+                    "description": "Launch configuration or compound, without the debugger. Empty: what Ctrl+F5 does."
+                  },
+                  "debug": {
+                    "type": "string",
+                    "description": "Launch configuration or compound, with the debugger. Empty: what F5 does."
+                  },
+                  "command": {
+                    "type": "string",
+                    "description": "VS Code command id."
+                  },
+                  "args": {
+                    "type": "array",
+                    "description": "Arguments for the command."
+                  },
+                  "action": {
+                    "type": "string",
+                    "description": "Another action."
+                  }
+                }
+              }
+            }
+          }
+        },
         "gkeys.taskKeys": {
           "type": "object",
-          "additionalProperties": { "type": "string" },
+          "additionalProperties": {
+            "type": "string"
+          },
           "default": {},
-          "markdownDescription": "Task name to G-key, e.g. `{ \"build\": \"G10\" }`. These tasks light their key however they are started (Ctrl+Shift+B, menu, G-key...)."
+          "markdownDescription": "Task name to G-key, e.g. `{ \"build\": \"G10\" }`. These tasks light their key even when started some other way (Ctrl+Shift+B, menu...)."
         },
         "gkeys.debugKey": {
           "type": "string",
           "default": "",
-          "markdownDescription": "G-key that shows *active* while any debug session runs, e.g. `G11`. Empty = only sessions started via `gkeys.startDebugging`."
+          "markdownDescription": "G-key that shows *active* during debug sessions started without a G-key, e.g. `G12` for plain F5."
         },
         "gkeys.showProblemsOnFailure": {
           "type": "boolean",
           "default": true,
-          "description": "Open the Problems panel when a tracked task fails."
+          "description": "When a tracked task fails, show where the error is: the Problems panel if the task's problem matcher found an error, else the task's terminal."
         }
       }
     }

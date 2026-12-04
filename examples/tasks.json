@@ -1,7 +1,8 @@
 {
   // Copy to <project>/.vscode/tasks.json and replace the commands.
-  // Each project defines tasks with the same names, so the same G-key
-  // builds/deploys whatever project is open.
+  // The G-keys find these by themselves: "build" is the default build task, and
+  // "install" (G9) and "installer" (G12) are the tasks of those names. Other names can be
+  // picked on first use or set in gkeys.actions (see settings.jsonc).
   "version": "2.0.0",
   "tasks": [
     {
@@ -12,16 +13,19 @@
       "problemMatcher": "$tsc"
     },
     {
-      "label": "test",
+      // A single shell task (not dependsOn) so the extension gets a real exit code.
+      "label": "installer",
       "type": "shell",
-      "command": "npm test",
-      "group": "test"
+      "command": "npm run build && npm run installer"
     },
     {
-      // A single shell task (not dependsOn) so the extension gets a real exit code.
-      "label": "build & deploy",
+      // Builds, makes what the project installs with and installs it here. Must end on its
+      // own and fail on any error, e.g. a silent Inno Setup installer:
+      // "dist\setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART", or for a VS Code
+      // extension: "npx vsce package -o app.vsix && code-insiders --install-extension app.vsix --force"
+      "label": "install",
       "type": "shell",
-      "command": "npm run build && npm run deploy"
+      "command": "npm run build && npm run installer && dist\\setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
     }
   ]
 }

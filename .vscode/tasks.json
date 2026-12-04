@@ -1,0 +1,58 @@
+{
+  // G-keys on this repo: G9 = build + install the extension, G10 = build,
+  // G11 = build + restart the daemon + reopen the editor, G12 = installer
+  // (see settings.json). Each is one shell task, so the extension gets a real exit code.
+  // cmd.exe is pinned because Windows PowerShell 5 has no "&&".
+  "version": "2.0.0",
+  "options": {
+    "shell": { "executable": "cmd.exe", "args": ["/d", "/c"] }
+  },
+  "tasks": [
+    {
+      // Compiles every daemon module, loads config.json + the iCUE SDK DLL, runs the tests.
+      "label": "build",
+      "type": "shell",
+      "command": ".venv\\Scripts\\python.exe -m compileall -q -l . && .venv\\Scripts\\python.exe gkeys_daemon.py --check && .venv\\Scripts\\python.exe -m unittest test_gui_model test_volume test_autostart test_daemon",
+      "options": { "cwd": "${workspaceFolder}\\daemon" },
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      // The running (elevated) daemon checks the new code, then restarts itself on it:
+      // it keeps its admin rights, so there is no UAC prompt. Fails if the check fails,
+      // and the old daemon keeps running.
+      "label": "restart daemon",
+      "type": "shell",
+      "command": ".venv\\Scripts\\python.exe gkeys_daemon.py --restart",
+      "options": { "cwd": "${workspaceFolder}\\daemon" },
+      "problemMatcher": []
+    },
+    {
+      // Opens the config editor on the code on disk. --replace first closes the editor of the
+      // same config (it saves a pending edit, as when closed by hand); if that one stays open
+      // (it asks about a change it can't save), no second editor opens.
+      "label": "open editor",
+      "type": "shell",
+      "command": "start \"\" .venv\\Scripts\\pythonw.exe gui.py --replace",
+      "options": { "cwd": "${workspaceFolder}\\daemon" },
+      "problemMatcher": []
+    },
+    {
+      // G9: what this repo installs while developing is the VS Code extension. Compiles,
+      // packages the .vsix and installs it into the VS Code that runs this task (${execPath}).
+      // Open windows keep the old extension until "Developer: Reload Window".
+      "label": "install",
+      "type": "shell",
+      // the .ps1, not the .cmd: that one pauses on failure, and the task would never end
+      "command": "set \"PSModulePath=\" && powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\install-extension.ps1 -ExecPath \"${execPath}\"",
+      "problemMatcher": []
+    },
+    {
+      // Tests, .vsix, PyInstaller and Inno Setup -> dist\gkeys-lights-setup-<VERSION>.exe
+      "label": "installer",
+      "type": "shell",
+      "command": "scripts\\build-installer.cmd",
+      "problemMatcher": []
+    }
+  ]
+}

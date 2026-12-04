@@ -8,8 +8,8 @@ VS Code builds → G10 breathes blue while building → green on success / red o
 
 ```
 G-key ─(iCUE SDK key event)→ daemon ─(sends Ctrl+Alt+Shift+Fn)→ VS Code keybinding
-   └→ vscode-extension: gkeys.runTask {task, key}
-         task events ─HTTP→ daemon (127.0.0.1:47800) ─iCUE SDK v4 (shared mode)→ G-key LED
+   └→ vscode-extension: gkeys.press {key} → action → steps (tasks, debug sessions)
+         status ─HTTP→ daemon (127.0.0.1:47800) ─iCUE SDK v4 (shared mode)→ G-key LED
 ```
 
 - **No iCUE setup** beyond enabling the SDK. The daemon takes over presses of exactly the
@@ -17,23 +17,43 @@ G-key ─(iCUE SDK key event)→ daemon ─(sends Ctrl+Alt+Shift+Fn)→ VS Code 
   alpha=0 hands a key's lighting back to the profile.
 - `daemon/` – Python 3.14, `cuesdk` 4.0.84 (official ctypes binding, bundles the DLL).
   Owns per-key state and renders at 30 fps. Stdlib HTTP server, no other deps.
-- `vscode-extension/` – TypeScript, no runtime deps. Translates task/debug
-  lifecycle into `POST /led`. Packaged as a local `.vsix`.
+- `vscode-extension/` – TypeScript, no runtime deps. Runs per-project actions and
+  translates task/debug lifecycle into `POST /led`. Packaged as a local `.vsix`.
 
 ### Daemon HTTP API
 - `POST /led {"key": "G10"|10, "state": <state>, "color"?: [r,g,b]}`
 - `POST /led {"key", "preview": [r,g,b]|null}` – show a color over the key's state without
   saving (editor's color chooser); expires after 10 s unless repeated
+- `POST /context {"id", "app", "keys": {"G10": bool}, "focused"?, "gained"?}` – a window's
+  report; `"keys": null` forgets the window and its states.
+  `GET /context` → foreground program, front window, windows, dark keys
+- `POST /led` with `"window": id` sets a state that shows only while that window is in front
 - `POST /arrange {"dry_run"?: bool}` – tidy windows (see below)
 - `POST /reload` – re-read config.json (400 and keeps the old one if invalid)
 - `POST /macro {"key"}` – run that key's action now
 - `POST /quit` – shut down cleanly (`gkeys_daemon.py --stop`)
+- `POST /restart` – run the code on disk with `--check` (500 and keep running if it fails), then
+  stop and start a copy with the same arguments + `--replace --no-elevate`. The copy is a child,
+  so it keeps the admin rights without a UAC prompt. `gkeys_daemon.py --restart` waits for the
+  new pid in `/health`; this repo's G11 (`.vscode/`) is build + that + `gui.py --replace`.
 - `POST /clear`, `GET /state`, `GET /health`
-- `/macro`, `/reload`, `/arrange`, `/quit` refuse requests with an `Origin` header (web pages).
+- `/macro`, `/reload`, `/arrange`, `/quit`, `/restart` refuse requests with an `Origin` header (web pages).
 - States: `idle` (iCUE shows through) · `running` (breathing) · `success`
   (solid, fades after `success_hold_s`) · `failed` (solid until next state;
   `failed_hold_s: 0`) · `active` (solid, e.g. debug session alive)
 - All timing/colors in `daemon/config.json`.
+
+### Windows and dark keys
+- What a key shows: preview > the front window's state > the state without a window > resting.
+- The front window is found by its handle (root owner), which the daemon binds to a report
+  id when that report says `focused` and the program in front matches `app`. `gained` (the
+  moment of focus) may take over a handle; a repeat may only claim an unbound one, because it
+  can arrive just after a switch. A handle nobody claimed borrows nothing from other windows.
+- A window state's clock starts when first rendered, so an unseen success doesn't fade away.
+- A key with nothing to do shows (0, 0, 0) instead of its resting color. Unusable = the front
+  window says false; without a report for that key, if it has `keys.<G>.needs_report` (G9–G12),
+  or it has only `apps` actions (no `action`) and another program is in front. So a window
+  running an old extension (installing does not reload open windows) shows those keys off.
 
 ### Keys: resting colors and macros (`config.json > keys`, `daemon/macros.py`)
 - Per key, all optional: `label`, `color` (resting color; missing = iCUE profile color),
@@ -57,6 +77,41 @@ G-key ─(iCUE SDK key event)→ daemon ─(sends Ctrl+Alt+Shift+Fn)→ VS Code 
   reference to `sdk.session_state_changed_event_handler` / `sdk.event_handler`
   across those calls (done in `Lights.stop()` and `spike_test.py`).
 - SDK callbacks run on a foreign thread: only record state there; do SDK work in the render loop.
+- **Sleep/resume:** the session drops (`CSS_ConnectionLost`) and reconnects on its own, but
+  `CorsairGetDevices` right after the reconnect can block for hours (seen 2026-12-02). Ending
+  the session releases it (`CE_NotConnected`). The render-loop watchdog (`Lights._watchdog`)
+  logs every thread's stack after `STALL_S` of no frames, then disconnects and reconnects.
+  Right after iCUE starts, `get_devices` returns no devices; init retries every `INIT_RETRY_S`.
+- Uncaught thread exceptions are logged via `threading.excepthook` (pythonw has no stderr).
+
+## VS Code actions (`vscode-extension/src`)
+
+- `gkeys.keys` (key → action name; default G7 `stageAndMessage`, G8 `commitAndPush`,
+  G9 `install`, G10 `build`, G11 `run`, G12 `installer`; `debug` has no key; other names run the task of that name) and `gkeys.actions` (name → step or list of steps: `task`, `run`,
+  `debug`, `command`, `action`). Both are merged entry by entry across user and
+  project settings (`Project.setting`, not VS Code's own merge).
+- `actions.ts` resolves a name: settings, else the remembered pick (workspace state),
+  else tasks.json / launch.json, else a quick pick. Automatic `run`/`debug` prepend
+  `build` unless the launch configuration has a `preLaunchTask` or no build is known
+  without asking. Explicit definitions get nothing prepended.
+- Without asking (automatic choice, lit keys), only `Project.ownTasks()` count: tasks.json, and
+  detected tasks except types offered in any folder (`NEEDS_FILES`: `cmake` without
+  CMakeLists.txt / presets / `cmake.sourceDirectory`, `cppbuild`). `fetchTasks` activates
+  CMake Tools in every window. The quick pick still lists every task.
+- `runner.ts` runs steps until one fails; pressing a key again stops its run. Job
+  steps show `running`, program steps (`run`, `debug`, `keepsRunning` tasks) `active`.
+  A program that ends normally or is stopped goes `idle`, not `success`.
+- Keys, keybindings (`gkeys.press {key}`) and the daemon's combos are fixed per key;
+  projects change only what the action means.
+- `daemon.ts` sends one key's states in order and clears them when the window closes.
+- `availability.ts` reports (`POST /context`) which of `gkeys.keys` have something to do
+  (`Planner.available`, never asks; only the project's own setup counts, not the F5
+  fallback): every window, on change, on gaining focus, and every
+  10 s for a restarted daemon (which forgets states until they next change). Tasks are
+  detected again only when project files or settings change.
+- Every `/led` carries the window's id; closing the window withdraws it.
+- When adding new extension features or key conventions that affect workspace setup or key
+  assignments, also update `examples/agent-prompt.md` (and `examples/` / `README.md`).
 
 ## Volume wheel (`daemon/volume.py`, `config.json > volume_wheel`)
 
@@ -82,15 +137,27 @@ the whole desktop: **every window visible, moving as few as possible.**
 - Algorithm: settled windows (filling a zone / adjacent-zone block / maximized,
   not covered) and fully visible unzoned windows (`visible_threshold`, default 0.97)
   that don't cover a settled one stay → others by priority take free zones (rule's preferred monitor,
-  then `fill_order`) → split multi-zone windows → overlap: higher priority evicts the
-  lowest-priority window (which stays put, behind), else stack behind same app /
-  lowest priority → monitors with `spans` that changed re-flow (DELD070: 1 → maximized,
-  2 → 2/3 + 1/3) with the fewest moves.
+  then `fill_order`) → split multi-zone windows → overlap: spread evenly over low slots and Any
+  tiles (low first when equally full; the first window covers a low slot's program, later ones
+  go behind that window), else higher priority evicts the lowest-priority window (which stays put,
+  behind), else stack behind same app / lowest priority → monitors with `spans` that changed
+  re-flow (DELD070: 1 → maximized, 2 → 2/3 + 1/3) with the fewest moves.
+- Repeat press: the same arrange key again within `arrange.cycle_window_s` (default 15 s; another
+  macro or a reload ends the streak) plans as usual, then each program's windows trade places
+  (`rotate_programs`: places ordered by monitor, zones, front to back; each window takes the
+  next place), so hidden ones come forward in turn. Other programs stay. The first press only tidies.
+  If the active window ends up behind, the focus goes to its program's window that took its place.
+- The active window is never planned behind another: on its full monitor it covers a low slot,
+  else the least important window, else the nearest slot; nothing evicts it. Restoring or
+  maximizing activates a window, so `arrange()` gives the focus back afterwards.
 - Config: `config.json > arrange` (`ignore_monitors`, `fill_order`, `monitors.<model>.spans`, `rules`
   matching `process`/`class`/`title` → `priority`, `monitor`, `zones` (0-based), `ignore`).
-  `slots`: monitor → layout id → zone (0-based, string) → program. That program's first windows
-  always go to those zones (already there first, then same monitor, then most recent), even if
-  visible elsewhere, and can't be evicted: VS Code → both halves of DEL4080. Keyed by layout id
+  `slots`: monitor → layout id → zone (0-based, string) → program, or
+  `{"program", "priority": "low"}` (plain string = normal; `macros.slot_entry` / `arranger.slot_entry`
+  read both). That program's first windows always go to those zones (already there first, then
+  same monitor, then most recent; normal slots before low ones), even if visible elsewhere, and
+  can't be evicted: VS Code → both halves of DEL4080. A low slot's window may be covered by a
+  window that found no free zone. Keyed by layout id
   so switching FancyZones layouts keeps each layout's assignments.
   `ignore_monitors` (model ids) wins over `fill_order` and rules: nothing is moved
   onto those monitors, and windows already there are brought back. Monitors merely
@@ -119,6 +186,9 @@ effects, window layout (`arrange.slots`). Dark mode by default, stored in
 - Color chooser: nothing is saved while it is open; the key follows via `/led` preview, which ends
   only after the daemon has reloaded the new color.
 - Dragging a key tile onto another swaps their entries (and `arrange.led_key`).
+- Window layout: dragging a tile that has a program onto another editable tile (any monitor) swaps
+  their slot entries, program and priority (`ConfigDoc.move_slot`); Ctrl copies, Esc cancels. When
+  zoomed in, left-drag from such a tile moves it; from anywhere else (or middle button) it pans.
 - Tests must not show windows or take focus: `python -m unittest test_gui_model` and
   `gui.py --smoke --config <temp copy>`. Never run them against the real config. (The smoke
   test copies the given file itself and uses a stand-in daemon.) For screenshots,
@@ -143,22 +213,27 @@ effects, window layout (`arrange.slots`). Dark mode by default, stored in
   it; it is not stored in `config.json`. Key names are repeated in `setup.iss`.
 - One daemon per port: `Server` disables `SO_REUSEADDR`. `--replace` stops the running one first.
 - The editor holds mutex `GKeyLightsEditor` so setup asks for it to be closed.
+- Each editor marks its window (`SetPropW`, `gui.instance_mark(config)`). `gui.py --replace` sends
+  `WM_CLOSE` to the editors of the same config (they save, as when closed by hand), waits up to
+  15 s, and opens nothing if one stays open (it asked about a change it can't save).
 - A new lazy or dynamic import must still be visible to PyInstaller.
 
 ## Intended 18-key layout (from planning)
 
-| Row | Keys | Global profile | VS Code profile | Color |
-|---|---|---|---|---|
-| 1 Layouts | G1–G3 | **Tidy windows** (`Ctrl+Alt+Shift+F12`) · FancyZones layouts 2–3 | same | blue |
-| 2 Desktops | G4–G6 | Launch "Dev" PowerToys Workspace · desktop ← · → | same | cyan |
-| 3 Tools | G7–G9 | Command Palette · Text Extractor · Color Picker | same | yellow |
-| 4 Build/Run | G10–G12 | media prev/play/next | Build · Debug · Stop | green (stop orange) |
-| 5 Git | G13–G15 | Snip · Clipboard history · Lock | stage all · commit · sync | purple |
-| 6 Ship | G16–G18 | mute · vol− · vol+ | **Deploy** (red, far corner) · run tests · test at cursor | red/orange |
+As configured in `daemon/config.json`, which is the authority:
+
+| Keys | Everywhere | In VS Code |
+|---|---|---|
+| G1–G3 | tidy windows: presets Vibecoding · Web · Tidal | same |
+| G4–G6 | unused (dark) | Explorer · Search (toggle sidepanel, `Ctrl+Alt+Shift+F4`, `F11`) · unused |
+| G7–G8 | – | stage all + AI commit message (opens Source Control) · commit + push across repo & submodules (`Ctrl+Alt+Shift+F9`, `F10`) |
+| G9–G12 | – | build & install · build · build & run · build installer (`Ctrl+Alt+Shift+F7`, `F5`, `F6`, `F8`) |
+| G13–G15 | Command Palette · Text Extractor · Color Picker | same |
+| G16–G18 | snap left · up · right | git stage all · commit · sync (`Ctrl+Alt+Shift+F1`–`F3`) |
 
 The VS Code column is each key's `apps` entry for `Code - Insiders.exe` (the VS Code used on
-this machine; user dir `%APPDATA%/Code - Insiders/User`, CLI `code-insiders`). G2–G4 have no
-action yet (no FancyZones layout hotkeys or PowerToys Workspace exist). Example bindings in `examples/`.
+this machine; user dir `%APPDATA%/Code - Insiders/User`, CLI `code-insiders`). Example
+bindings in `examples/`.
 
 ## Status
 
@@ -171,6 +246,12 @@ action yet (no FancyZones layout hotkeys or PowerToys Workspace exist). Example 
 - [x] LED read-back from iCUE: all 18 resting colors, failed, breathing and clear are correct.
 - [x] Macros: hotkey → action, reload and failure handling tested.
 - [x] Direct G-key presses confirmed on the real keyboard (G1, G5, G6).
+- [x] Per-project build/run/debug actions (extension 0.2.0): checked against a stand-in
+  `vscode` module (2026-12-01).
+- [ ] Per-project actions tried in real VS Code with the keyboard.
+- [x] Per-window keys and dark keys: daemon unit tests, the stand-in `vscode` module, and two
+  such windows against the daemon's HTTP API (2026-12-01).
+- [ ] Switching between two real VS Code windows seen on the keyboard.
 
 ## Open questions – answer by running `daemon/spike_test.py`
 1. ~~Does the original K95 RGB expose G1–G18 in the SDK's G-key LED group?~~ **Yes**, group 1, indices 1–18.
@@ -182,8 +263,13 @@ action yet (no FancyZones layout hotkeys or PowerToys Workspace exist). Example 
 - Compound tasks (`dependsOn`) have no process/exit code; extension infers
   failure from any child exiting non-zero. Prefer a single shell task
   (`npm run build && npm run deploy`).
-- Background/watch tasks never end → would breathe forever. Don't bind them.
-- F5 debugging isn't a task; tracked via debug session events (`active` → `idle`).
+- Background/watch tasks never end → a build step would breathe until pressed again.
+  A server or app belongs in a `run` action (`keepsRunning`).
+- Exit codes of launched programs come from the debug adapter (a tracker watches for
+  `exited`); without one a crash looks like a normal end. A `terminate`/`disconnect`
+  before that means the user stopped it.
+- Some debuggers rename their session, so a launch adopts unclaimed sessions.
+- Plain F5 (no G-key) only lights a key if `gkeys.debugKey` is set.
 
 ## Roadmap ideas
 - Git row: commit key lit only when the repo is dirty, sync key when behind remote.
@@ -196,12 +282,14 @@ cd daemon
 python -m venv .venv && .venv\Scripts\pip install -r requirements.txt
 .venv\Scripts\python spike_test.py          # hardware checks
 .venv\Scripts\python gkeys_daemon.py -v     # run in console
+.venv\Scripts\python gkeys_daemon.py --restart  # running daemon restarts on new code, keeps admin
 .venv\Scripts\python gkeys_daemon.py --demo # cycle all effects on G1..G18
 python arranger.py --list | --dry-run       # inspect / plan window tidy (moves nothing)
 
 scripts\run-daemon.cmd [-Console | -Stop]    # (re)start in background, logs to daemon/gkeys.log; sets up venv
-scripts\install-extension.cmd [-Editor code] # build, package, install (default: Insiders)
-scripts/run-gui.cmd                          # config editor
+scripts\install-extension.cmd [-Editor code] # build, package, install (default: Insiders;
+                                             # the G9 task passes -ExecPath ${execPath}: the running build)
+scripts/run-gui.cmd [--replace]              # config editor (--replace: close the open one first)
 scripts\build-installer.cmd [-InstallInno | -SkipInstaller | -SkipTests]   # exe installer in dist/
 cd daemon && python -m unittest test_gui_model test_volume test_autostart test_daemon
 ```
