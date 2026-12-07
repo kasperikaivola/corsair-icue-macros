@@ -11,20 +11,17 @@ from __future__ import annotations
 import argparse
 import copy
 import ctypes
-import ctypes.wintypes as wt
-import hashlib
 import os
 import subprocess
 import sys
 import threading
-import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal  # noqa: E402
-from PySide6.QtGui import QKeySequence, QShortcut  # noqa: E402
+from PySide6.QtGui import QIcon, QKeySequence, QShortcut  # noqa: E402
 from shiboken6 import delete  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
@@ -2061,49 +2058,8 @@ def _show_errors() -> None:
     sys.excepthook = report
 
 
-_user32 = ctypes.WinDLL("user32", use_last_error=True)
-_user32.GetPropW.restype = wt.HANDLE
-_user32.GetPropW.argtypes = [wt.HWND, wt.LPCWSTR]
-_user32.SetPropW.restype = wt.BOOL
-_user32.SetPropW.argtypes = [wt.HWND, wt.LPCWSTR, wt.HANDLE]
-_user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
-_user32.IsWindow.argtypes = [wt.HWND]
-_WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-_user32.EnumWindows.argtypes = [_WNDENUMPROC, wt.LPARAM]
-WM_CLOSE = 0x0010
-
-
-def instance_mark(config: str) -> str:
-    """Window property that marks an editor of this config file (see --replace)."""
-    key = os.path.normcase(os.path.abspath(config)).encode("utf-8")
-    return "GKeyLightsEditor:" + hashlib.sha1(key).hexdigest()[:16]
-
-
-def editor_windows(config: str) -> list[int]:
-    mark, found = instance_mark(config), []
-
-    def check(hwnd, _lparam):
-        if _user32.GetPropW(hwnd, mark):
-            found.append(hwnd)
-        return True
-
-    _user32.EnumWindows(_WNDENUMPROC(check), 0)
-    return found
-
-
-def close_editors(config: str, timeout: float = 15.0) -> bool:
-    """Ask every open editor of this config to close, as if its close button was clicked
-    (it saves a pending edit first). True once they are gone; False if one is still open,
-    e.g. because it asks whether to drop a change it can't save."""
-    windows = editor_windows(config)
-    for hwnd in windows:
-        _user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
-    end = time.monotonic() + timeout
-    while any(_user32.IsWindow(h) for h in windows):
-        if time.monotonic() > end:
-            return False
-        time.sleep(0.1)
-    return True
+from launcher import (  # noqa: E402 - Qt-free; also used by the daemon
+    WM_CLOSE, _user32, close_editors, editor_windows, instance_mark)
 
 
 def main(argv=None) -> int:
@@ -2131,6 +2087,7 @@ def main(argv=None) -> int:
     if not args.smoke:  # held until exit, so the installer can tell the editor is open
         ctypes.windll.kernel32.CreateMutexW(None, False, EDITOR_MUTEX)
     app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setWindowIcon(QIcon(str(app_paths.asset_path("gkeys.ico"))))
     if args.smoke:
         import gui_smoke
         return gui_smoke.run(Editor, config, args.settings, dispose)

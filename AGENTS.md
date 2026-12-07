@@ -241,6 +241,23 @@ effects, window layout (`arrange.slots`). Dark mode by default, stored in
   it; it is not stored in `config.json`. Key names are repeated in `setup.iss`.
 - One daemon per port: `Server` disables `SO_REUSEADDR`. `--replace` stops the running one first.
 - The editor holds mutex `GKeyLightsEditor` so setup asks for it to be closed.
+- Installer tasks: `autostart`, `startmenu` (on), `desktopicon` (off). Both shortcuts run
+  `gkeys-daemon.exe --open-editor` (`open_app`: start the daemon unless `/health` answers, then
+  `launcher.open_editor`). 0.1's Start menu folder is deleted on upgrade.
+- Icon: `daemon/assets/gkeys.ico`, drawn by `installer/make_icon.py` (checked in; rerun only to
+  change the art). Embedded in both exes, bundled as data for `app_paths.asset_path`.
+
+### Notification area icon (`daemon/tray.py`)
+- The daemon shows it (`App.start_tray`, not with `--no-tray`): plain Win32 on thread `tray` with a
+  hidden top-level window (message-only windows miss `TaskbarCreated`, sent when Explorer restarts).
+  NOTIFYICON_VERSION_4: click = `NIN_SELECT`, right click = `WM_CONTEXTMENU`.
+- Elevated daemon: `ChangeWindowMessageFilterEx` lets Explorer's messages through.
+- Click / Open editor → `launcher.open_editor`: focuses the editor of this config (window property
+  `instance_mark`), else starts one; an elevated caller starts it with Explorer's token
+  (`run_as_shell_user`), so the editor isn't elevated. Ignores a second click within 3 s.
+- Restart daemon = `/restart` (refused with a message box if the new code fails `--check`);
+  Quit = `server.shutdown()`. Commands run on their own thread: they stop the tray thread.
+- The tooltip shows the keyboard connection, refreshed every 4 s.
 - Each editor marks its window (`SetPropW`, `gui.instance_mark(config)`). `gui.py --replace` sends
   `WM_CLOSE` to the editors of the same config (they save, as when closed by hand), waits up to
   15 s, and opens nothing if one stays open (it asked about a change it can't save).

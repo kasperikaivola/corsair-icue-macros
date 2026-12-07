@@ -15,8 +15,10 @@ from PyInstaller.utils.win32.versioninfo import (
 
 DAEMON = os.path.join(os.path.dirname(SPECPATH), "daemon")
 VERSION = os.environ["GKEYS_VERSION"]
-# The config a new installation starts with (app_paths.config_path copies it).
-DEFAULTS = [(os.path.join(DAEMON, "config.json"), "defaults")]
+ICON = os.path.join(DAEMON, "assets", "gkeys.ico")
+# The config a new installation starts with (app_paths.config_path copies it), and the
+# icon the tray and the editor's windows load (app_paths.asset_path).
+DEFAULTS = [(os.path.join(DAEMON, "config.json"), "defaults"), (ICON, "assets")]
 
 
 def version_info(name: str, description: str) -> VSVersionInfo:
@@ -43,7 +45,7 @@ def version_info(name: str, description: str) -> VSVersionInfo:
 def program(script: str, name: str, description: str, **options):
     a = Analysis([os.path.join(DAEMON, script)], pathex=[DAEMON], datas=DEFAULTS, **options)
     exe = EXE(PYZ(a.pure), a.scripts, [], exclude_binaries=True, name=name, console=False,
-              upx=False, version=version_info(name, description))
+              upx=False, icon=ICON, version=version_info(name, description))
     return exe, a.binaries, a.datas
 
 

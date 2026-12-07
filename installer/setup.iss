@@ -29,7 +29,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 AppMutex={#EditorMutex}
-UninstallDisplayIcon={app}\{#GuiExe}
+UninstallDisplayIcon={app}\{#DaemonExe}
+SetupIconFile=..\daemon\assets\gkeys.ico
 OutputDir={#OutputDir}
 OutputBaseFilename=gkeys-lights-setup-{#AppVersion}
 Compression=lzma2
@@ -38,21 +39,28 @@ WizardStyle=modern
 
 [Tasks]
 Name: "autostart"; Description: "Start {#AppName} with Windows"
+Name: "startmenu"; Description: "Add {#AppName} to the Start menu"
+Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 Name: "vsinsiders"; Description: "Install the extension into VS Code Insiders"; GroupDescription: "VS Code:"; Check: HasInsiders
 Name: "vscode"; Description: "Install the extension into VS Code"; GroupDescription: "VS Code:"; Check: HasStable
 
 [InstallDelete]
 ; files an older version had and this one doesn't
 Type: filesandordirs; Name: "{app}\_internal"
+; 0.1's Start menu folder (editor, start and stop daemon): the icon in the taskbar does that now
+Type: filesandordirs; Name: "{group}"
+; shortcuts an earlier install made, now unticked
+Type: files; Name: "{autoprograms}\{#AppName}.lnk"; Tasks: not startmenu
+Type: files; Name: "{autodesktop}\{#AppName}.lnk"; Tasks: not desktopicon
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#VsixFile}"; DestDir: "{app}"; DestName: "gkeys-lights.vsix"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\G-key editor"; Filename: "{app}\{#GuiExe}"
-Name: "{group}\Start the G-key daemon"; Filename: "{app}\{#DaemonExe}"; Parameters: "--replace"
-Name: "{group}\Stop the G-key daemon"; Filename: "{app}\{#DaemonExe}"; Parameters: "--stop"
+; Opens the editor, and starts the background program (the icon in the taskbar) if it isn't running.
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#DaemonExe}"; Parameters: "--open-editor"; WorkingDir: "{app}"; Comment: "G-key editor"; Tasks: startmenu
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#DaemonExe}"; Parameters: "--open-editor"; WorkingDir: "{app}"; Comment: "G-key editor"; Tasks: desktopicon
 
 [Run]
 ; The daemon owns the setting, so the checkbox here and the one in the editor agree.
@@ -60,7 +68,7 @@ Filename: "{app}\{#DaemonExe}"; Parameters: "--autostart on"; Flags: runhidden; 
 Filename: "{app}\{#DaemonExe}"; Parameters: "--autostart off"; Flags: runhidden; Tasks: not autostart
 Filename: "{code:InsidersCli}"; Parameters: "--install-extension ""{app}\gkeys-lights.vsix"" --force"; StatusMsg: "Installing the VS Code Insiders extension..."; Flags: runhidden; Tasks: vsinsiders
 Filename: "{code:StableCli}"; Parameters: "--install-extension ""{app}\gkeys-lights.vsix"" --force"; StatusMsg: "Installing the VS Code extension..."; Flags: runhidden; Tasks: vscode
-Filename: "{app}\{#DaemonExe}"; Parameters: "--replace"; Description: "Start the G-key daemon now"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#DaemonExe}"; Parameters: "--replace"; Description: "Start {#AppName} now (its icon appears in the taskbar)"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\{#GuiExe}"; Description: "Open the G-key editor"; Flags: nowait postinstall skipifsilent unchecked
 
 [Code]

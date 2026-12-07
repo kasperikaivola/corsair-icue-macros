@@ -13,6 +13,7 @@ from pathlib import Path
 
 APP_NAME = "G-Key Lights"
 DAEMON_EXE = "gkeys-daemon.exe"
+GUI_EXE = "gkeys-gui.exe"
 FROZEN = bool(getattr(sys, "frozen", False))
 HERE = Path(__file__).resolve().parent
 
@@ -52,14 +53,28 @@ def log_path() -> Path:
     return _user_folder("LOCALAPPDATA") / "gkeys.log"
 
 
+def asset_path(name: str) -> Path:
+    """A file shipped with the program, such as its icon."""
+    return (Path(sys._MEIPASS) if FROZEN else HERE) / "assets" / name
+
+
+def _pythonw() -> Path:
+    pythonw = HERE / ".venv" / "Scripts" / "pythonw.exe"
+    return pythonw if pythonw.exists() else Path(sys.executable).with_name("pythonw.exe")
+
+
+def gui_launch_parts() -> tuple[str, list[str]]:
+    """(executable, args) to start the editor without a console window."""
+    if FROZEN:
+        return str(Path(sys.executable).with_name(GUI_EXE)), []
+    return str(_pythonw()), [str(HERE / "gui.py")]
+
+
 def daemon_launch_parts() -> tuple[str, list[str]]:
     """(executable, args) to start this copy of the daemon without a window."""
     if FROZEN:
         return str(Path(sys.executable).with_name(DAEMON_EXE)), []
-    pythonw = HERE / ".venv" / "Scripts" / "pythonw.exe"
-    if not pythonw.exists():
-        pythonw = Path(sys.executable).with_name("pythonw.exe")
-    return str(pythonw), [str(HERE / "gkeys_daemon.py"), "--log-file", str(log_path())]
+    return str(_pythonw()), [str(HERE / "gkeys_daemon.py"), "--log-file", str(log_path())]
 
 
 def daemon_command() -> str:

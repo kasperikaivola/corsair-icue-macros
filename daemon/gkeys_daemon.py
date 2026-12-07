@@ -74,7 +74,9 @@ import app_paths
 import arranger
 import autostart
 import display_restore
+import launcher
 import macros
+import tray
 import volume
 import window_events
 import window_memory
@@ -639,6 +641,8 @@ class App:
         self.successor: list[str] | None = None
         self.successor_cwd: str | None = None
         self.restart_requested = False
+        self.server = None  # set by main(); the tray stops it
+        self.tray: tray.Tray | None = None
 
     def check_successor(self) -> None:
         """Run the successor's --check, so a broken edit never replaces a working daemon."""
@@ -676,7 +680,47 @@ class App:
             if n in self.lights._intercepted:
                 threading.Thread(target=self.on_hotkey, args=(f"G{n}",), daemon=True).start()
 
+    # ---- the notification area icon ----------------------------------------
+
+    def start_tray(self) -> None:
+        self.tray = tray.Tray(app_paths.asset_path("gkeys.ico"), on_open=self.open_editor,
+                              on_restart=self.restart_from_tray, on_quit=self.quit,
+                              status=self.tray_status)
+        if not self.tray.start():
+            log.warning("No notification area icon")
+
+    def open_editor(self) -> None:
+        launcher.open_editor(self.path)
+
+    def quit(self) -> None:
+        log.info("Quit from the notification area")
+        if self.server:
+            self.server.shutdown()  # main() then stops everything
+
+    def restart_from_tray(self) -> None:
+        log.info("Restart from the notification area")
+        try:
+            self.check_successor()
+        except RuntimeError as e:
+            log.error("Restart refused: %s", e)
+            _message_box("Restart daemon", f"The daemon keeps running.\n\n{e}")
+            return
+        self.restart_requested = True
+        self.quit()
+
+    def tray_status(self) -> str:
+        lights = self.lights
+        if lights.device_id is None:
+            text = "Waiting for iCUE and the keyboard"
+        else:
+            text = f"{lights.device_model or 'Keyboard'} connected"
+            if not lights.macro_keys:
+                text += ", G-key presses via hotkeys only"
+        return text + (" (admin)" if is_elevated() else "")
+
     def stop(self) -> None:
+        if self.tray:
+            self.tray.stop()
         self.events.stop()
         self.displays.stop()
         self.memory.save(force=True)
@@ -1021,6 +1065,33 @@ def run_demo(lights: Lights) -> None:
     lights.clear()
 
 
+def _message_box(title: str, text: str) -> None:
+    MB_ICONERROR, MB_SETFOREGROUND, MB_TOPMOST = 0x10, 0x10000, 0x40000
+    ctypes.windll.user32.MessageBoxW(None, text, f"G-Key Lights: {title}",
+                                     MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST)
+
+
+def daemon_answers(config: Path) -> bool:
+    host, port = _address(config)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        opener.open(f"http://{host}:{port}/health", timeout=2).close()
+        return True
+    except OSError:
+        return False
+
+
+def open_app(config: Path) -> int:
+    """What the Start menu and desktop shortcuts do: start the daemon unless it is running,
+    then open the editor (or bring it to the front)."""
+    if not daemon_answers(config):
+        exe, args = app_paths.daemon_launch_parts()
+        log.info("Starting the daemon")
+        launcher.start_detached([exe, *args, "--config", str(config)], str(Path(exe).parent))
+    launcher.open_editor(config)
+    return 0
+
+
 def is_elevated() -> bool:
     """True when running with an elevated (Administrator) token."""
     try:
@@ -1054,6 +1125,10 @@ def main() -> None:
                          "(keeps its admin rights), wait for it, then exit")
     ap.add_argument("--replace", action="store_true",
                     help="stop the running daemon first, then run")
+    ap.add_argument("--open-editor", action="store_true",
+                    help="start the daemon unless it is running, open the editor, then exit "
+                         "(what the Start menu entry does)")
+    ap.add_argument("--no-tray", action="store_true", help="no notification area icon")
     ap.add_argument("--autostart", choices=("on", "off"),
                     help="turn 'Start with Windows' on or off, then exit")
     ap.add_argument("--no-elevate", action="store_true",
@@ -1096,6 +1171,8 @@ def main() -> None:
             raise SystemExit(0 if stop_running(path) else 1)
         if args.restart:
             raise SystemExit(0 if restart_running(path) else 1)
+        if args.open_editor:
+            raise SystemExit(open_app(path))
         cfg = load_config(path)
     except (OSError, ValueError) as e:
         log.error("%s: %s", args.config or "config.json", e)
@@ -1135,7 +1212,10 @@ def main() -> None:
         # must not keep the install folder busy as their working directory.
         ctypes.windll.kernel32.SetDllDirectoryW(None)
         os.chdir(Path.home())
+    app.server = server
     app.start()
+    if not args.no_tray:
+        app.start_tray()
     log.info("Listening on http://%s:%d", *addr)
     try:
         server.serve_forever()

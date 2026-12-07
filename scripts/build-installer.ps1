@@ -92,7 +92,8 @@ if (-not $SkipTests) {
     Write-Host '== Tests'
     Push-Location $daemon
     try {
-        & $python -B -m unittest test_gui_model test_volume test_autostart test_daemon
+        & $python -B -m unittest test_gui_model test_volume test_autostart test_daemon `
+            test_arranger test_display_restore test_window_memory
         if ($LASTEXITCODE) { throw 'Tests failed.' }
     } finally {
         Pop-Location

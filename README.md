@@ -17,13 +17,19 @@ scripts\build-installer.cmd -InstallInno    # first time: also installs Inno Set
 scripts\build-installer.cmd                 # -> dist\gkeys-lights-setup-<VERSION>.exe
 ```
 Needs Python 3.14 and Node.js to build; the installed app needs neither. The
-installer is per user (no admin rights) and offers **Start G-Key Lights with
-Windows** and installing the VS Code extension. Enable the SDK in iCUE as below.
+installer is per user (no admin rights). It offers **Start G-Key Lights with
+Windows** (on), a **Start menu** entry (on), a **desktop shortcut** (off) and installing
+the VS Code extension. Enable the SDK in iCUE as below.
 
+- While it runs, G-Key Lights has an icon in the taskbar's notification area. Click it
+  to open the editor; right-click for **Open editor**, **Restart daemon** and **Quit**.
+  Windows may first put the icon under the ^ arrow; drag it onto the taskbar to keep it there.
+- The Start menu entry and desktop shortcut open the editor, and start G-Key Lights first
+  if it isn't running.
 - The installed config is `%APPDATA%\G-Key Lights\config.json`, created from
-  `daemon\config.json` as it was at build time. Updates and uninstalling keep it.
+  `daemon\config.json` as it was at build time. Updates and uninstalling keep it, and so
+  does what it learned about your windows (`window-memory.json`, `displays.json` next to it).
 - The log is `%LOCALAPPDATA%\G-Key Lights\gkeys.log`.
-- The Start menu has the editor and shortcuts to start and stop the daemon.
 - Uninstalling leaves the VS Code extension installed.
 - The version comes from `VERSION`. The installer isn't signed, so Windows may
   warn about it on another PC.

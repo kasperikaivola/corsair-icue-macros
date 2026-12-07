@@ -356,6 +356,73 @@ class WindowEventTests(unittest.TestCase):
         self.assertEqual(len(problems), 4, problems)
 
 
+class TrayTests(unittest.TestCase):
+    """The notification area icon's commands (no icon is shown)."""
+
+    def setUp(self):
+        folder = Path(tempfile.mkdtemp(prefix="gk tray "))
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        self.path = folder / "config.json"
+        self.path.write_text(json.dumps(CONFIG), encoding="utf-8")
+        self.app = daemon.App(self.path, daemon.load_config(self.path))
+        self.app.server = mock.Mock()
+
+    def test_click_opens_and_menu_commands_run(self):
+        import tray
+        done = threading.Event()
+        calls = []
+        t = tray.Tray(None, on_open=lambda: (calls.append("open"), done.set()),
+                      on_restart=None, on_quit=None)
+        t._wndproc(None, tray.WM_TRAY, 0, tray.NIN_SELECT | (1 << 16))
+        self.assertTrue(done.wait(2))
+        self.assertEqual(calls, ["open"])
+        t._run_command(99)  # unknown: nothing
+
+    def test_quit_stops_the_server(self):
+        self.app.quit()
+        self.app.server.shutdown.assert_called_once()
+        self.assertFalse(self.app.restart_requested)
+
+    def test_restart_only_when_the_new_code_passes_its_check(self):
+        with mock.patch.object(self.app, "check_successor", side_effect=RuntimeError("broken")), \
+             mock.patch.object(daemon, "_message_box") as box:
+            self.app.restart_from_tray()
+        box.assert_called_once()
+        self.app.server.shutdown.assert_not_called()
+        with mock.patch.object(self.app, "check_successor"):
+            self.app.restart_from_tray()
+        self.assertTrue(self.app.restart_requested)
+        self.app.server.shutdown.assert_called_once()
+
+    def test_status_text(self):
+        self.assertIn("Waiting for iCUE", self.app.tray_status())
+        self.app.lights.device_id, self.app.lights.device_model = "x", "K95 RGB"
+        self.app.lights.macro_keys = True
+        self.assertTrue(self.app.tray_status().startswith("K95 RGB connected"))
+
+    def test_open_app_starts_the_daemon_only_when_none_answers(self):
+        with mock.patch.object(daemon, "daemon_answers", return_value=False), \
+             mock.patch.object(daemon.launcher, "start_detached") as start, \
+             mock.patch.object(daemon.launcher, "open_editor") as editor:
+            daemon.open_app(self.path)
+        self.assertIn(str(self.path), start.call_args[0][0])
+        editor.assert_called_once_with(self.path)
+        with mock.patch.object(daemon, "daemon_answers", return_value=True), \
+             mock.patch.object(daemon.launcher, "start_detached") as start, \
+             mock.patch.object(daemon.launcher, "open_editor"):
+            daemon.open_app(self.path)
+        start.assert_not_called()
+
+    def test_open_editor_focuses_an_open_one(self):
+        import launcher
+        with mock.patch.object(launcher, "editor_windows", return_value=[42]), \
+             mock.patch.object(launcher, "focus") as focus, \
+             mock.patch.object(launcher, "start_detached") as start:
+            self.assertEqual(launcher.open_editor(self.path), "focused")
+        focus.assert_called_once_with(42)
+        start.assert_not_called()
+
+
 class SnapTests(unittest.TestCase):
     def test_types_the_windows_snap_shortcut(self):
         for direction in macros.SNAP_DIRECTIONS:
