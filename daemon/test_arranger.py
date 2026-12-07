@@ -680,5 +680,31 @@ class PlanNewTests(unittest.TestCase):
         self.assertEqual((p.mon, p.zones), (self.a, (2,)))
 
 
+class SnapUpTests(unittest.TestCase):
+    """The snap-up key: zone above -> Win+Up, top zone -> maximize, maximized -> bottom."""
+
+    ROWS = [(0, 0, 1440, 800), (0, 800, 1440, 1600), (0, 1600, 1440, 2520)]  # Vertical 3
+    HALVES = [(0, 0, 1280, 1400), (1280, 0, 2560, 1400)]
+
+    def test_zone_above_lets_fancyzones_move_it(self):
+        self.assertEqual(arranger.snap_up_step(self.ROWS, self.ROWS[2], False), ("keys", None))
+        self.assertEqual(arranger.snap_up_step(self.ROWS, self.ROWS[1], False), ("keys", None))
+
+    def test_top_zone_maximizes(self):
+        self.assertEqual(arranger.snap_up_step(self.ROWS, self.ROWS[0], False), ("maximize", None))
+        self.assertEqual(arranger.snap_up_step(self.HALVES, self.HALVES[1], False),
+                         ("maximize", None))
+
+    def test_maximized_goes_to_bottom_zone_below_it(self):
+        full = (0, 0, 1440, 2520)
+        self.assertEqual(arranger.snap_up_step(self.ROWS, full, True, self.ROWS[0]),
+                         ("move", self.ROWS[2]))
+        self.assertEqual(arranger.snap_up_step(self.HALVES, (0, 0, 2560, 1400), True,
+                                               self.HALVES[1]), ("move", self.HALVES[1]))
+
+    def test_no_zones_keeps_windows_behaviour(self):
+        self.assertEqual(arranger.snap_up_step([], (0, 0, 10, 10), False), ("keys", None))
+
+
 if __name__ == "__main__":
     unittest.main()

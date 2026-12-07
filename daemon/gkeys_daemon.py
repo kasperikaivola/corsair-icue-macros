@@ -820,6 +820,9 @@ class App:
             self._run_arrange_key(name, preset if preset else None)
             return True
         self.clear_arrange_cycle()
+        if t == "snap" and action.get("direction") == "up":
+            arranger.snap_up(self.cfg.get("arrange", {}), self.arrange._preset())
+            return True
         macros.run_action(action, self.arrange)
         return True
 

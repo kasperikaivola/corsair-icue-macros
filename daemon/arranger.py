@@ -1313,6 +1313,63 @@ def place_new(cfg: dict, hwnd: int, preset: str | None = None, memory=None,
     return {"placed": ok, "action": action}
 
 
+SNAP_TOL_PX = 20
+
+
+def snap_up_step(zones: list[Rect], frame: Rect, maximized: bool,
+                 normal: Rect | None = None) -> tuple[str, Rect | None]:
+    """What "snap up" does with a window on a monitor with these zones:
+    ("keys", None) - a zone is above it: FancyZones moves it there (Win+Up);
+    ("maximize", None) - it is at the top already;
+    ("move", rect) - it is maximized: it goes to the bottom zone below where it was
+    before (`normal`, its restored position), so the key cycles bottom -> top -> max."""
+    if not zones:
+        return ("keys", None)
+    if maximized:
+        ref = normal or frame
+        lowest = max(z[3] for z in zones)
+        bottom = [z for z in zones if z[3] >= lowest - SNAP_TOL_PX]
+        cx = (ref[0] + ref[2]) / 2
+
+        def overlap(z: Rect) -> int:
+            return max(0, min(z[2], ref[2]) - max(z[0], ref[0]))
+
+        return ("move", min(bottom, key=lambda z: (-overlap(z), abs((z[0] + z[2]) / 2 - cx))))
+    above = any(z[3] <= frame[1] + SNAP_TOL_PX and min(z[2], frame[2]) > max(z[0], frame[0])
+                for z in zones)
+    return ("keys", None) if above else ("maximize", None)
+
+
+def snap_up(cfg: dict, preset: str | None = None) -> None:
+    """The snap-up key on the foreground window: see snap_up_step. The window ends up where
+    the user asked, so the move is not marked as ours (it is learned like a FancyZones snap)."""
+    from macros import send_combo  # macros doesn't import arranger; keep it that way
+
+    user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+    h = user32.GetForegroundWindow()
+    mon = None
+    if h and not user32.IsIconic(h):
+        hmon = user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
+        mon = next((m for m in load_monitors(resolve_config(cfg, preset)) if m.handle == hmon), None)
+    maximized = bool(h and user32.IsZoomed(h))
+    normal = None
+    if maximized:
+        wp = WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(wp)
+        if user32.GetWindowPlacement(h, ctypes.byref(wp)):
+            normal = _rect(wp.rcNormalPosition)
+    step, rect = snap_up_step(mon.zones if mon else [], frame_rect(h) if h else (0, 0, 0, 0),
+                              maximized, normal)
+    log.info("snap up: %s", step)
+    if step == "maximize":
+        user32.ShowWindow(h, SW_MAXIMIZE)
+    elif step == "move":
+        w = Win(h, window_text(h), class_name(h), process_name(h), 0, frame_rect(h), True, mon)
+        _move_window(w, rect, False)
+    else:
+        send_combo("win+up")
+
+
 def monitor_title(m: Monitor) -> str:
     """The monitor's own name from its EDID, e.g. 'DELL U2713HM'."""
     try:

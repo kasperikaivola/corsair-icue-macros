@@ -67,6 +67,8 @@ G-key ─(iCUE SDK key event)→ daemon ─(sends Ctrl+Alt+Shift+Fn)→ VS Code 
 - `macros.validate_config()` is the one authority on validity (daemon start, reload, GUI).
 - `snap` only types Win+arrow, so FancyZones itself moves the window and keeps track of it
   (this machine: override Windows Snap on, move by position on, not across monitors).
+- `snap` up (`arranger.snap_up`) cycles: a zone above → Win+Up; already in the top zone →
+  maximize; maximized → the bottom zone under its restored position (moved by us, but learned).
 - `/reload` reconfigures the volume wheel only if its section changed (reopening the port
   forgets GLM's level, and the editor reloads after every edit).
 - Keep resting colors distinct from the status colors (G10/G11/G16 are dimmed for that).
