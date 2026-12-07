@@ -28,7 +28,7 @@ G-key ─(iCUE SDK key event)→ daemon ─(sends Ctrl+Alt+Shift+Fn)→ VS Code 
   report; `"keys": null` forgets the window and its states.
   `GET /context` → foreground program, front window, windows, dark keys
 - `POST /led` with `"window": id` sets a state that shows only while that window is in front
-- `POST /arrange {"dry_run"?: bool}` – tidy windows (see below)
+- `POST /arrange {"dry_run"?, "preset"?, "cycle"?, "keep_active_on_top"?}` – tidy windows (see below)
 - `POST /displays/restore {"dry_run"?}` – windows back to this monitor setup's snapshot;
   `GET /memory` – learned places, usage, saved setups
 - `POST /reload` – re-read config.json (400 and keeps the old one if invalid)
@@ -151,6 +151,8 @@ the whole desktop: **every window visible, moving as few as possible.**
   (`rotate_programs`: places ordered by monitor, zones, front to back; each window takes the
   next place), so hidden ones come forward in turn. Other programs stay. The first press only tidies.
   If the active window ends up behind, the focus goes to its program's window that took its place.
+  An arrange action's `keep_active_on_top: true` (editor switch "Keep active window on top")
+  keeps the active window out of the rotation: it stays in front in its planned place.
 - The active window is never planned behind another: on its full monitor it covers a low slot,
   else the least important window, else the nearest slot; nothing evicts it. Restoring or
   maximizing activates a window, so `arrange()` gives the focus back afterwards.
@@ -242,7 +244,10 @@ effects, window layout (`arrange.slots`). Dark mode by default, stored in
   `StartupApproved` flag). The editor checkbox and installer task (`--autostart on|off`) both use
   it; it is not stored in `config.json`. Key names are repeated in `setup.iss`.
 - One daemon per port: `Server` disables `SO_REUSEADDR`. `--replace` stops the running one first.
-- The editor holds mutex `GKeyLightsEditor` so setup asks for it to be closed.
+- Setup and uninstall close what runs (`CloseRunning` in `setup.iss`): daemon `--stop` (HTTP, works on
+  an elevated daemon), editors via plain `taskkill` (WM_CLOSE: they save), `taskkill /F` for the rest,
+  and only if something still runs (elevated) a dialog with a UAC shield button → `runas taskkill /F`.
+  No `AppMutex`: it only told the user to close the editor (the editor still holds `GKeyLightsEditor`).
 - Installer tasks: `autostart`, `startmenu` (on), `desktopicon` (off). Both shortcuts run
   `gkeys-daemon.exe --open-editor` (`open_app`: start the daemon unless `/health` answers, then
   `launcher.open_editor`). 0.1's Start menu folder is deleted on upgrade.

@@ -447,6 +447,14 @@ class Editor(QWidget):
                 grid.addWidget(label("Tidies every window so all are visible, moving as few as "
                                      "possible. Presets and tile assignments are edited on the "
                                      "Window layout tab.", "muted", wrap=True), 1, 1)
+                self.keep_active_switch = ToggleSwitch(self.theme, "Keep active window on top")
+                self.keep_active_switch.clicked.connect(lambda _on: self.on_action())
+                grid.addWidget(self.keep_active_switch, 2, 1)
+                grid.addWidget(label("Pressing the key again soon after makes each program's "
+                                     "windows trade places, so hidden ones come forward. With "
+                                     "this on, the active window still gets a tile but stays "
+                                     "in front there; its program's other windows take turns "
+                                     "in the other places.", "muted", wrap=True), 3, 1)
             elif kind == "snap":
                 grid.addWidget(label("Direction", wrap=True), 0, 0)
                 self.snap_box = QComboBox()
@@ -999,6 +1007,7 @@ class Editor(QWidget):
             return a[name] if isinstance(a.get(name), str) else ""
 
         self.fill_arrange_presets(value("preset") or None)
+        self.keep_active_switch.setChecked(a.get("keep_active_on_top") is True)
         self.snap_box.setCurrentIndex(max(0, self.snap_box.findData(value("direction"))))
         self.keys_edit.setText(value("keys"))
         self.pt_box.setCurrentIndex(max(0, self.pt_box.findData(value("tool"))))
@@ -1185,6 +1194,8 @@ class Editor(QWidget):
             preset = self.arrange_preset_box.currentData()
             if preset:
                 a["preset"] = preset
+            if self.keep_active_switch.isChecked():
+                a["keep_active_on_top"] = True
         elif t == "snap":
             a["direction"] = self.snap_box.currentData()
         elif t == "keys":

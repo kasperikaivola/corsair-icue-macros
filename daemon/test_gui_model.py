@@ -259,6 +259,15 @@ class EditTests(TempConfig):
         d.update_key("G1", action={"type": "none"})
         self.assertNotIn("action", d.data["keys"]["G1"])
 
+    def test_arrange_keep_active_on_top_stored_only_when_on(self):
+        d = self.doc()
+        d.update_key("G1", action={"type": "arrange", "keep_active_on_top": True})
+        self.assertEqual(d.data["keys"]["G1"]["action"],
+                         {"type": "arrange", "keep_active_on_top": True})
+        self.assertEqual(d.get_action("G1"), {"type": "arrange", "keep_active_on_top": True})
+        d.update_key("G1", action={"type": "arrange", "keep_active_on_top": False})
+        self.assertEqual(d.data["keys"]["G1"]["action"], {"type": "arrange"})
+
     def test_color_clear_and_trigger_strip(self):
         d = self.doc()
         d.update_key("G1", color=None, trigger="  ctrl+alt+f9 ")

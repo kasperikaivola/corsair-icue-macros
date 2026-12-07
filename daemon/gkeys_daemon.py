@@ -561,12 +561,12 @@ class Arrange:
         self.preset: str | None = None  # of the last tidy: new windows follow its slots
 
     def __call__(self, dry_run: bool = False, preset: str | None = None,
-                 cycle: bool = False) -> dict:
+                 cycle: bool = False, keep_active: bool = False) -> dict:
         if not self.lock.acquire(blocking=False):
             return {"error": "already arranging"}
         try:
             result = arranger.arrange(self.cfg, dry_run, preset=preset, cycle=cycle,
-                                      memory=self.memory)
+                                      memory=self.memory, keep_active=keep_active)
             if not dry_run:
                 self.preset = preset
         except Exception as e:  # noqa: BLE001 - e.g. FancyZones files missing
@@ -793,16 +793,18 @@ class App:
         with self._arrange_cycle_lock:
             self._last_arrange = None
 
-    def _run_arrange_key(self, key_name: str, preset: str | None) -> None:
+    def _run_arrange_key(self, key_name: str, preset: str | None,
+                         keep_active: bool = False) -> None:
         """The first press tidies; pressing the same key again soon after (within
-        arrange.cycle_window_s of the last press) rotates windows of the same program."""
+        arrange.cycle_window_s of the last press) rotates windows of the same program
+        (keep_active: except the active window, which stays on top)."""
         token = (key_name, preset or None)
         window = arrange_cycle_window(self.cfg)
         with self._arrange_cycle_lock:
             last = self._last_arrange
             cycle = (last is not None and last[0] == token
                      and time.monotonic() - last[1] <= window)
-        result = self.arrange(preset=preset, cycle=cycle)
+        result = self.arrange(preset=preset, cycle=cycle, keep_active=keep_active)
         if "error" in result:
             self.clear_arrange_cycle()
             raise RuntimeError(result["error"])
@@ -817,7 +819,8 @@ class App:
         log.info("%s: running %s (app: %s)", name, t, app)
         if t == "arrange":
             preset = action.get("preset")
-            self._run_arrange_key(name, preset if preset else None)
+            self._run_arrange_key(name, preset if preset else None,
+                                  action.get("keep_active_on_top") is True)
             return True
         self.clear_arrange_cycle()
         if t == "snap" and action.get("direction") == "up":
@@ -948,8 +951,10 @@ def make_handler(app: App):
                     if preset is not None and not isinstance(preset, str):
                         raise ValueError("preset must be text")
                     dry_run = bool(body.get("dry_run"))
+                    keep = body.get("keep_active_on_top") is True
                     if body.get("cycle"):
-                        result = arrange(dry_run, preset=preset or None, cycle=True)
+                        result = arrange(dry_run, preset=preset or None, cycle=True,
+                                         keep_active=keep)
                     else:
                         result = arrange(dry_run, preset=preset or None)
                     if not dry_run and "error" not in result:

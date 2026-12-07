@@ -518,6 +518,30 @@ class AnyTileDistributionAndCycleTests(unittest.TestCase):
         self.assertEqual([(c.args[0], c.args[1]) for c in swp.call_args_list], [(10, 11)])
         set_fg.assert_called_once_with(12)
 
+    def test_cycle_keeps_the_active_window_on_top_when_asked(self):
+        cfg = {"fill_order": ["SAM0BC9"], "slots": {"SAM0BC9": {"{a}": {"0": "explorer.exe"}}}}
+
+        def wins():
+            e1 = make_win(10, "explorer.exe", self.m1, self.m1.zones[0], z=0, current=(0,),
+                          active=True)
+            n = make_win(11, "notes.exe", self.m1, self.m1.zones[1], z=1, current=(1,))
+            e2 = make_win(12, "explorer.exe", self.m1, self.m1.zones[1], z=2, current=(1,),
+                          visible=False)
+            e3 = make_win(13, "explorer.exe", self.m1, self.m1.zones[1], z=3, current=(1,),
+                          visible=False)
+            return e1, n, e2, e3
+
+        e1, n, e2, e3 = wins()
+        arranger.plan([self.m1], [e1, n, e2, e3], cfg, cycle=True)
+        self.assertIsNotNone(arranger.resolve(e1)[1])  # by default the active one rotates too
+        e1, n, e2, e3 = wins()
+        arranger.plan([self.m1], [e1, n, e2, e3], cfg, cycle=True, keep_active=True)
+        self.assertEqual((e1.target.mon, e1.target.zones), (self.m1, (0,)))
+        self.assertIsNone(arranger.resolve(e1)[1])  # still in its tile, in front
+        # the other explorer windows trade places among themselves, behind notes
+        self.assertIsNone(n.under)
+        self.assertEqual((e3.under, e2.under), (n, e3))
+
     def test_cycle_does_not_bury_newly_snapped_active_floating_window(self):
         cfg = {"fill_order": ["SAM0BC9"]}
         active = make_win(10, "new.exe", self.m1, (100, 100, 600, 600),

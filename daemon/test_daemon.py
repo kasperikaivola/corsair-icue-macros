@@ -611,7 +611,7 @@ class ArrangePresetTests(unittest.TestCase):
         app.hotkeys.set.return_value = []
         calls = []
         app.arrange = mock.Mock(
-            side_effect=lambda dry_run=False, preset=None, cycle=False: (
+            side_effect=lambda dry_run=False, preset=None, cycle=False, keep_active=False: (
                 calls.append((preset, cycle)) or {"windows": 2, "moves": 0}
             )
         )
@@ -649,7 +649,7 @@ class ArrangePresetTests(unittest.TestCase):
                    arrange={"cycle_window_s": 10})
         app = daemon.App(Path("unused.json"), cfg)
         calls = []
-        app.arrange = mock.Mock(side_effect=lambda dry_run=False, preset=None, cycle=False: (
+        app.arrange = mock.Mock(side_effect=lambda dry_run=False, preset=None, cycle=False, keep_active=False: (
             calls.append(cycle) or {"windows": 2, "moves": 0}))
         now = [1000.0]
         with mock.patch.object(daemon.time, "monotonic", side_effect=lambda: now[0]):
@@ -658,6 +658,19 @@ class ArrangePresetTests(unittest.TestCase):
                 app.run_macro("G1", None)
         self.assertEqual(calls, [False, True, True, False, True])
         self.assertEqual(daemon.arrange_cycle_window({}), daemon.CYCLE_WINDOW_S)
+
+    def test_arrange_key_passes_keep_active_on_top(self):
+        cfg = dict(CONFIG, keys={"G1": {"action": {"type": "arrange", "keep_active_on_top": True}},
+                                 "G2": {"action": {"type": "arrange"}}})
+        app = daemon.App(Path("unused.json"), cfg)
+        calls = []
+        app.arrange = mock.Mock(side_effect=lambda dry_run=False, preset=None, cycle=False,
+                                keep_active=False: calls.append(keep_active) or {"windows": 0})
+        app.run_macro("G1", None)
+        app.run_macro("G2", None)
+        self.assertEqual(calls, [True, False])
+        self.assertIsNone(macros._action_problem({"type": "arrange", "keep_active_on_top": False}))
+        self.assertIsNotNone(macros._action_problem({"type": "arrange", "keep_active_on_top": 1}))
 
 
 class FakeSdk:

@@ -13,7 +13,6 @@
 #define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
 #define ApprovedKey "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 #define RunValue "GKeyLights"
-#define EditorMutex "GKeyLightsEditor"
 
 [Setup]
 AppId={{{#AppGuid}}
@@ -28,7 +27,6 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
-AppMutex={#EditorMutex}
 UninstallDisplayIcon={app}\{#DaemonExe}
 SetupIconFile=..\daemon\assets\gkeys.ico
 OutputDir={#OutputDir}
@@ -143,28 +141,118 @@ begin
   end;
 end;
 
-{ ---- the running daemon ---- }
+{ ---- closing the daemon and the editor ----
+  The daemon usually runs as administrator (run_as_admin), and setup (per user, no
+  admin rights) can't end such a process. So: ask the daemon to quit over HTTP, close
+  the editors as if by hand (they save), end what is left that we may end, and ask for
+  administrator rights only if something still runs. }
 
-procedure StopInstalledDaemon;
+function GetCurrentProcessId: Cardinal;
+  external 'GetCurrentProcessId@kernel32.dll stdcall';
+function ProcessIdToSessionId(Pid: Cardinal; var Session: Cardinal): BOOL;
+  external 'ProcessIdToSessionId@kernel32.dll stdcall';
+
+{ ' /PID n' for each process of ours in this logon session (one exe, or both when
+  Name is ''), as taskkill arguments. }
+function OurProcesses(const Name: String): String;
 var
-  Exe: String;
+  Session: Cardinal;
+  Locator, Service, Items, Item: Variant;
+  Where: String;
+  I: Integer;
+begin
+  Result := '';
+  if not ProcessIdToSessionId(GetCurrentProcessId, Session) then
+    Session := 0;
+  if Name <> '' then
+    Where := 'Name = ''' + Name + ''''
+  else
+    Where := 'Name = ''{#DaemonExe}'' OR Name = ''{#GuiExe}''';
+  try
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    Service := Locator.ConnectServer('.', 'root\CIMV2');
+    Items := Service.ExecQuery('SELECT ProcessId, SessionId FROM Win32_Process WHERE ' + Where);
+    for I := 0 to Items.Count - 1 do
+    begin
+      Item := Items.ItemIndex(I);
+      if Cardinal(Item.SessionId) = Session then
+        Result := Result + ' /PID ' + IntToStr(Item.ProcessId);
+    end;
+  except
+    Log('Listing processes failed: ' + GetExceptionMessage);
+  end;
+end;
+
+function WaitUntilClosed(Seconds: Integer): Boolean;
+var
+  I: Integer;
+begin
+  for I := 1 to Seconds * 4 do
+  begin
+    Result := OurProcesses('') = '';
+    if Result then
+      exit;
+    Sleep(250);
+  end;
+  Result := OurProcesses('') = '';
+end;
+
+{ '' once nothing of ours runs, else what to tell the user. }
+function CloseRunning(Interactive: Boolean): String;
+var
+  Exe, Pids: String;
   Code: Integer;
 begin
-  Exe := ExpandConstant('{app}\{#DaemonExe}');
-  if not FileExists(Exe) then
+  Result := '';
+  if OurProcesses('') = '' then
     exit;
-  Exec(Exe, '--stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
-  Sleep(1000);
-  { in case it didn't answer; does nothing if it has exited }
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#DaemonExe}', '', SW_HIDE,
+
+  { the daemon quits when asked, admin or not }
+  Exe := ExpandConstant('{app}\{#DaemonExe}');
+  if FileExists(Exe) then
+    Exec(Exe, '--stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  { without /F taskkill closes the editor's window: it saves, as when closed by hand }
+  Pids := OurProcesses('{#GuiExe}');
+  if Pids <> '' then
+    Exec(ExpandConstant('{sys}\taskkill.exe'), Pids, '', SW_HIDE, ewWaitUntilTerminated, Code);
+  if WaitUntilClosed(15) then
+    exit;
+
+  { not responding: end what we are allowed to }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F' + OurProcesses(''), '', SW_HIDE,
     ewWaitUntilTerminated, Code);
-  Sleep(500);
+  if WaitUntilClosed(3) then
+    exit;
+
+  Result := '{#AppName} is still running and could not be closed. Quit it from its icon ' +
+    'in the taskbar, then try again.';
+  if not Interactive then
+    exit;
+  { what is left runs as administrator: only now ask for those rights }
+  if TaskDialogMsgBox('Close {#AppName}?',
+      '{#AppName} is running as administrator, so closing it needs administrator rights.',
+      mbConfirmation, MB_OKCANCEL, ['Close {#AppName}', 'Cancel'], IDOK) <> IDOK then
+    exit;
+  if not ShellExec('runas', ExpandConstant('{sys}\taskkill.exe'), '/F' + OurProcesses(''),
+      '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Log('Elevated taskkill did not run: ' + SysErrorMessage(Code));
+  if WaitUntilClosed(5) then
+    Result := '';
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  StopInstalledDaemon;
-  Result := '';
+  Result := CloseRunning(not WizardSilent);
+end;
+
+function InitializeUninstall: Boolean;
+var
+  Problem: String;
+begin
+  Problem := CloseRunning(not UninstallSilent);
+  Result := Problem = '';
+  if not Result then
+    SuppressibleMsgBox(Problem, mbError, MB_OK, IDOK);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -173,7 +261,6 @@ var
 begin
   if CurUninstallStep <> usUninstall then
     exit;
-  StopInstalledDaemon;
   { leave an entry that starts some other copy, such as one run from source }
   if RegQueryStringValue(HKCU, '{#RunKey}', '{#RunValue}', Command)
     and (Pos(Lowercase(ExpandConstant('{app}\')), Lowercase(Command)) > 0) then

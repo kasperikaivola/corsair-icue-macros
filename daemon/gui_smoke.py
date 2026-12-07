@@ -675,6 +675,14 @@ def exercise(app, daemon: FakeDaemon) -> None:
     set_type("arrange")
     app.arrange_preset_box.setCurrentIndex(app.arrange_preset_box.findData("Focus Renamed"))
     assert app.doc.get_action("G2") == {"type": "arrange", "preset": "Focus Renamed"}
+    app.keep_active_switch.click()
+    assert app.doc.get_action("G2") == {"type": "arrange", "preset": "Focus Renamed",
+                                        "keep_active_on_top": True}
+    app.select("G1")
+    app.select("G2")
+    assert app.keep_active_switch.isChecked()
+    app.keep_active_switch.click()
+    assert app.doc.get_action("G2") == {"type": "arrange", "preset": "Focus Renamed"}
     app.tabs.setCurrentWidget(app.tab_layout)
     daemon.calls.clear()
     app.tidy(True)

@@ -34,7 +34,9 @@ Goal: every window visible, moving as few windows as possible.
  6. With `cycle=True` (the same arrange G-key pressed again soon), windows of the same
     program trade places after planning: each takes the next one's place (in monitor,
     zone and front-to-back order), the last the first's, so hidden ones come forward
-    in turn. Windows of other programs stay where the plan put them.
+    in turn. Windows of other programs stay where the plan put them. With
+    `keep_active=True` the active window keeps its front place and the rest of its
+    program's windows rotate through the other places.
 
 Standalone:
     python arranger.py --list       # monitors, zones, windows and where they sit
@@ -702,7 +704,8 @@ def outranks(a: Win, b: Win) -> bool:
 
 
 
-def plan(monitors: list[Monitor], wins: list[Win], cfg: dict, cycle: bool = False) -> None:
+def plan(monitors: list[Monitor], wins: list[Win], cfg: dict, cycle: bool = False,
+         keep_active: bool = False) -> None:
     """Fill in .target / .under on every window (see module docstring)."""
     managed = [m for m in monitors if m.managed]
     by_name = {}
@@ -985,14 +988,15 @@ def plan(monitors: list[Monitor], wins: list[Win], cfg: dict, cycle: bool = Fals
 
     # 7. a repeat press: windows of the same program trade places
     if cycle:
-        rotate_programs(wins)
+        rotate_programs(wins, keep_active)
 
 
-def rotate_programs(wins: list[Win]) -> None:
+def rotate_programs(wins: list[Win], keep_active: bool = False) -> None:
     """Move each program's planned windows one place on: the window in place i takes
     place i + 1, the last takes the first. Places are ordered by monitor (left to right),
     zones, then front to back, so that pressing again keeps going the same way and every
-    hidden window comes forward in turn. Windows left floating (keep) don't take part."""
+    hidden window comes forward in turn. Windows left floating (keep) don't take part,
+    nor, with keep_active, the active window: it stays on top where the plan put it."""
     def depth(w: Win) -> int:
         d, h, seen = 0, w, set()
         while h.target is None and h.under is not None and h not in seen:
@@ -1018,6 +1022,8 @@ def rotate_programs(wins: list[Win]) -> None:
     groups: dict[str, list[tuple[Win, int]]] = {}
     for front, s in stacks.items():
         for i, w in enumerate(s):
+            if keep_active and w.active and i == 0:
+                continue
             groups.setdefault(w.process.lower(), []).append((front, i))
     new = {front: list(s) for front, s in stacks.items()}
     for positions in groups.values():
@@ -1102,16 +1108,17 @@ def _describe(p: Placement) -> str:
 
 
 def arrange(cfg: dict, dry_run: bool = False, preset: str | None = None,
-            cycle: bool = False, memory=None) -> dict:
+            cycle: bool = False, memory=None, keep_active: bool = False) -> dict:
     """Tidy all windows now. cfg is the "arrange" section of config.json; memory is a
-    window_memory.WindowMemory (usage, homes, learned places), or None."""
+    window_memory.WindowMemory (usage, homes, learned places), or None. keep_active: a
+    repeat press (cycle) leaves the active window on top in its place."""
     user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
     cfg = resolve_config(cfg, preset)
     monitors = load_monitors(cfg)
     wins = load_windows(monitors, cfg)
     if memory is not None:
         memory.annotate(wins, monitors)
-    plan(monitors, wins, cfg, cycle=cycle)
+    plan(monitors, wins, cfg, cycle=cycle, keep_active=keep_active)
 
     moves, stacks, actions = [], [], []
     for w in wins:
@@ -1437,6 +1444,8 @@ def main() -> None:
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--list", action="store_true", help="show monitors and windows, move nothing")
     g.add_argument("--dry-run", action="store_true", help="print the plan, move nothing")
+    ap.add_argument("--keep-active", action="store_true",
+                    help="with --cycle: the active window stays on top in its place")
     args = ap.parse_args()
     import sys
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # window titles are arbitrary Unicode
@@ -1446,7 +1455,8 @@ def main() -> None:
     if args.list:
         print(describe(cfg, preset=args.preset))
     else:
-        arrange(cfg, dry_run=args.dry_run, preset=args.preset, cycle=args.cycle)
+        arrange(cfg, dry_run=args.dry_run, preset=args.preset, cycle=args.cycle,
+                keep_active=args.keep_active)
 
 
 if __name__ == "__main__":

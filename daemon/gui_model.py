@@ -286,7 +286,7 @@ class ComboRecorder:
 
 # ---- actions ------------------------------------------------------------------
 
-ACTION_FIELDS = {"none": (), "arrange": ("preset",), "snap": ("direction",), "keys": ("keys",),
+ACTION_FIELDS = {"none": (), "arrange": ("preset", "keep_active_on_top"), "snap": ("direction",), "keys": ("keys",),
                  "powertoys": ("tool",), "open": ("target",), "run": ("command", "cwd")}
 
 
@@ -302,6 +302,8 @@ def normalize_action(a, default_preset: str = DEFAULT_PRESET) -> dict:
             v = v.strip()
             if not v or v.lower() == default_preset.lower():
                 v = None
+        if f == "keep_active_on_top":
+            v = True if v is True else None  # off is the default: not stored
         if f == "cwd":
             v = v or None
         if f == "command":

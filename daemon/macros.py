@@ -133,6 +133,8 @@ def _action_problem(a) -> str | None:
         preset = a.get("preset")
         if preset is not None and (not isinstance(preset, str) or not preset.strip()):
             return "preset must be text"
+        if "keep_active_on_top" in a and not isinstance(a["keep_active_on_top"], bool):
+            return "keep_active_on_top must be true or false"
     if t == "snap" and a.get("direction") not in SNAP_DIRECTIONS:
         return "snap needs a direction: left, right, up or down"
     if t == "keys":

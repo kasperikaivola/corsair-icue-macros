@@ -175,6 +175,9 @@ monitors are filled live under `arrange` in `daemon/config.json`.
 Press the same key again within 15 seconds (`arrange.cycle_window_s`) and windows of the
 same program trade places, so hidden ones come forward in turn. The first press
 only tidies. Windows that find no free tile go on top of tiles marked low priority.
+A tidy key's **Keep active window on top** switch (`"keep_active_on_top": true` in its
+action) leaves the active window in front of its tile on those repeat presses; its program's
+other windows take turns in the other places.
 
 Between presses the daemon watches your windows (each switch is `true` unless set to `false`
 under `arrange`):
