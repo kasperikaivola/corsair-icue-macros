@@ -291,6 +291,14 @@ def validate_config(cfg) -> list[str]:
         out += _slot_problems(arrange.get("slots", {}))
         if "cycle_window_s" in arrange and not _is_num(arrange["cycle_window_s"], 0, 3600):
             out.append("arrange.cycle_window_s: must be a number from 0 to 3600")
+        for flag in ("learn", "place_new", "restore_displays"):
+            if flag in arrange and not isinstance(arrange[flag], bool):
+                out.append(f"arrange.{flag}: must be true or false")
+        rules = arrange.get("rules", [])
+        if isinstance(rules, list):
+            for i, r in enumerate(rules):
+                if isinstance(r, dict) and "place_new" in r and not isinstance(r["place_new"], bool):
+                    out.append(f"arrange.rules[{i}].place_new: must be true or false")
         if "layouts" in arrange:
             out += _layouts_problems(arrange["layouts"], "arrange.layouts")
         if "presets" in arrange:

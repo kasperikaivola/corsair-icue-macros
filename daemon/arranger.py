@@ -54,6 +54,7 @@ import logging
 import math
 import os
 import re
+import time
 import uuid
 import winreg
 from dataclasses import dataclass, field
@@ -221,6 +222,16 @@ def process_name(hwnd) -> str:
 def foreground_process() -> str:
     hwnd = user32.GetForegroundWindow()
     return process_name(hwnd) if hwnd else ""
+
+
+# hwnd -> time.monotonic() of our last move, so window_events can tell the user's moves apart
+OWN_MOVES: dict[int, float] = {}
+OWN_MOVE_S = 3.0  # events for a window this long after we moved it are ours
+
+
+def moved_by_us(hwnd: int, within: float = OWN_MOVE_S) -> bool:
+    t = OWN_MOVES.get(hwnd)
+    return t is not None and time.monotonic() - t < within
 
 
 # ---- geometry ---------------------------------------------------------------
@@ -426,6 +437,11 @@ class Win:
     low: bool = False  # pinned to a low-priority slot: an overflow window may cover it
     current: tuple[int, ...] | None = None  # zones it fills now, on .monitor
     visible: bool = False  # within its monitor and not covered by anything
+    auto_place: bool = True  # rule's place_new: placed when it opens
+    # from window_memory (all empty without one):
+    usage: float = 0.0  # seconds in front lately; busier windows are placed first
+    home: "tuple[Monitor, tuple[int, ...]] | None" = None  # zones it was last put in
+    learned: list = field(default_factory=list)  # [(Monitor, zones)] the user puts its program in
     target: Placement | None = None
     under: "Win | None" = None  # overflow: stacked behind this window
 
@@ -658,6 +674,7 @@ def load_windows(monitors: list[Monitor], cfg: dict) -> list[Win]:
                 priority=int(rule.get("priority", default_prio)),
                 prefer=[prefer] if isinstance(prefer, str) else list(prefer),
                 prefer_zones=list(rule.get("zones", [])),
+                auto_place=rule.get("place_new", True) is not False,
                 active=(not minimized and h == fg),
                 minimized=minimized)
         w.visible = (not minimized and mon.managed and uncovered(frame, covers) >= min_visible
@@ -673,6 +690,16 @@ def load_windows(monitors: list[Monitor], cfg: dict) -> list[Win]:
 
 
 # ---- planning -----------------------------------------------------------------
+
+USAGE_LEAD_S = 60.0  # a window this much in front lately, and twice as much as another...
+
+
+def outranks(a: Win, b: Win) -> bool:
+    """a may cover b: more important, or as important and clearly busier lately."""
+    if a.priority != b.priority:
+        return a.priority > b.priority
+    return a.usage >= USAGE_LEAD_S and a.usage > 2 * b.usage
+
 
 
 def plan(monitors: list[Monitor], wins: list[Win], cfg: dict, cycle: bool = False) -> None:
@@ -712,6 +739,11 @@ def plan(monitors: list[Monitor], wins: list[Win], cfg: dict, cycle: bool = Fals
     def wanted_zones(w: Win, m: Monitor) -> list[int]:
         return w.prefer_zones if m.name in w.prefer or m.model in w.prefer else []
 
+    def remembered_places(w: Win, m: Monitor) -> list[tuple[int, ...]]:
+        out = [w.home[1]] if w.home and w.home[0] is m else []
+        out += [(z,) for z in wanted_zones(w, m) if 0 <= z < len(m.zones)]
+        return out + [zs for lm, zs in w.learned if lm is m]
+
     def shrink(m: Monitor, w: Win):
         """The lowest-priority multi-zone window on m keeps a single zone."""
         h = min(spanners(m), key=lambda h: (h.priority, -h.z))
@@ -720,16 +752,29 @@ def plan(monitors: list[Monitor], wins: list[Win], cfg: dict, cycle: bool = Fals
         release(h)
         take(h, m, [keep])
 
-    def pick(w: Win, m: Monitor, fz: list[int]) -> int:
-        for z in wanted_zones(w, m):
-            if z in fz:
-                return z
+    def pick(w: Win, m: Monitor, fz: list[int]) -> list[int]:
+        """Zones for w on m: where it was last, its rule's zones, where the user puts its
+        program (a whole block if free, else one free zone of it), else the nearest free zone."""
+        cands = remembered_places(w, m)
+        for zs in cands:
+            if all(z in fz for z in zs):
+                return list(zs)
+        for zs in cands:
+            for z in zs:
+                if z in fz:
+                    return [z]
         c = center(w.frame)
-        return min(fz, key=lambda i: (math.dist(center(m.zones[i]), c), i))
+        return [min(fz, key=lambda i: (math.dist(center(m.zones[i]), c), i))]
+
+    def preferred(w: Win) -> list[Monitor]:
+        """Monitors w has a claim on: its last place, then its rule's monitors."""
+        out = [w.home[0]] if w.home and w.home[0].managed else []
+        out += [by_name[n] for n in w.prefer if n in by_name]
+        return list(dict.fromkeys(out))
 
     def order(w: Win) -> list[Monitor]:
         out = [w.monitor] if w.active and w.monitor.managed else []
-        out += [by_name[n] for n in w.prefer if n in by_name]
+        out += preferred(w) + [lm for lm, _ in w.learned if lm.managed]
         return list(dict.fromkeys(out + fill))
 
     def cover(w: Win, h: Win):
@@ -763,7 +808,8 @@ def plan(monitors: list[Monitor], wins: list[Win], cfg: dict, cycle: bool = Fals
                 marked[m].add(zi)
                 slots.setdefault(program.lower(), []).append((m, zi, low))
     for program, places in slots.items():
-        waiting = sorted((w for w in wins if w.process.lower() == program), key=lambda w: w.z)
+        waiting = sorted((w for w in wins if w.process.lower() == program),
+                         key=lambda w: (-w.usage, w.z))
 
         def pin(w: Win, place: tuple[Monitor, int, bool]):
             take(w, place[0], [place[1]])
@@ -808,7 +854,7 @@ def plan(monitors: list[Monitor], wins: list[Win], cfg: dict, cycle: bool = Fals
             unsettled.remove(w)
 
     # 2-4. everything else, active window first, then most important
-    unsettled.sort(key=lambda w: (not w.active, -w.priority, w.z))
+    unsettled.sort(key=lambda w: (not w.active, -w.priority, -w.usage, w.z))
     for w in unsettled:
         mons = order(w)
         placed = False
@@ -819,7 +865,7 @@ def plan(monitors: list[Monitor], wins: list[Win], cfg: dict, cycle: bool = Fals
                 shrink(m, w)
                 fz = free(m)
             if fz:
-                take(w, m, [pick(w, m, fz)])
+                take(w, m, pick(w, m, fz))
                 placed = True
             else:
                 # never behind another window: cover a low slot, else the least important
@@ -836,18 +882,18 @@ def plan(monitors: list[Monitor], wins: list[Win], cfg: dict, cycle: bool = Fals
                 continue
         for m in mons:
             fz = free(m)
-            if not fz and m in mons[:len(w.prefer)] and spanners(m):
+            if not fz and m in preferred(w) and spanners(m):
                 shrink(m, w)
                 fz = free(m)
             if fz:
-                take(w, m, [pick(w, m, fz)])
+                take(w, m, pick(w, m, fz))
                 placed = True
                 break
         if not placed:
             for m in mons:
                 if spanners(m):
                     shrink(m, w)
-                    take(w, m, [pick(w, m, free(m))])
+                    take(w, m, pick(w, m, free(m)))
                     placed = True
                     break
         if placed:
@@ -873,8 +919,8 @@ def plan(monitors: list[Monitor], wins: list[Win], cfg: dict, cycle: bool = Fals
         pool = any_hs or hs
         others = [h for h in pool if not h.active]  # the active window is never covered
         low = min(others or pool, key=lambda h: (
-            h.pinned, h.priority, len(tile_windows[h]), rank.get(h.target.mon, 99), -h.z))
-        if w.active or (w.priority > low.priority and not low.pinned and not low.active):
+            h.pinned, h.priority, len(tile_windows[h]), h.usage, rank.get(h.target.mon, 99), -h.z))
+        if w.active or (outranks(w, low) and not low.pinned and not low.active):
             cover(w, low)
         else:
             def stack_key(h: Win):
@@ -1004,6 +1050,15 @@ def move_window(w: Win, rect: Rect, maximize: bool) -> bool:
     if user32.IsHungAppWindow(h):
         log.warning("skip (not responding): %s", w.label())
         return False
+    OWN_MOVES[h] = time.monotonic()
+    try:
+        return _move_window(w, rect, maximize)
+    finally:
+        OWN_MOVES[h] = time.monotonic()  # the events of the move arrive after it
+
+
+def _move_window(w: Win, rect: Rect, maximize: bool) -> bool:
+    h = w.hwnd
     if w.minimized or user32.IsIconic(h):
         user32.ShowWindow(h, SW_RESTORE)  # un-minimize before SetWindowPos
     if user32.IsZoomed(h):
@@ -1047,12 +1102,15 @@ def _describe(p: Placement) -> str:
 
 
 def arrange(cfg: dict, dry_run: bool = False, preset: str | None = None,
-            cycle: bool = False) -> dict:
-    """Tidy all windows now. cfg is the "arrange" section of config.json."""
+            cycle: bool = False, memory=None) -> dict:
+    """Tidy all windows now. cfg is the "arrange" section of config.json; memory is a
+    window_memory.WindowMemory (usage, homes, learned places), or None."""
     user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
     cfg = resolve_config(cfg, preset)
     monitors = load_monitors(cfg)
     wins = load_windows(monitors, cfg)
+    if memory is not None:
+        memory.annotate(wins, monitors)
     plan(monitors, wins, cfg, cycle=cycle)
 
     moves, stacks, actions = [], [], []
@@ -1104,11 +1162,155 @@ def arrange(cfg: dict, dry_run: bool = False, preset: str | None = None,
         # restoring or maximizing a window takes the focus: give it back
         if target_fg and not user32.IsIconic(target_fg) and user32.GetForegroundWindow() != target_fg:
             user32.SetForegroundWindow(target_fg)
+        if memory is not None:
+            memory.placed(homes(wins))
     log.info("arrange: %d windows, %d %s, %d overlapping",
              len(wins), len(moves) if dry_run else moved,
              "to move" if dry_run else "moved", len(stacks))
     return {"windows": len(wins), "moves": len(moves), "overlapping": len(stacks),
             "dry_run": dry_run, "actions": actions}
+
+
+def homes(wins: list[Win]) -> list[tuple[int, str, tuple[str, str, tuple[int, ...]]]]:
+    """Where the plan put each window, for WindowMemory.placed()."""
+    out = []
+    for w in wins:
+        p, _host = resolve(w)
+        if p is not None and not p.keep:
+            out.append((w.hwnd, w.process, (p.mon.name, p.mon.layout_id, p.zones)))
+    return out
+
+
+def zone_block(w: Win) -> tuple[Monitor, tuple[int, ...]] | None:
+    """The managed monitor and zones w fills now (maximized: all of them), else None."""
+    if w.minimized or not w.monitor.managed:
+        return None
+    if w.maximized:
+        return w.monitor, tuple(range(len(w.monitor.zones)))
+    return (w.monitor, w.current) if w.current else None
+
+
+def window_place(cfg: dict, hwnd: int, preset: str | None = None) -> tuple[Win, tuple | None] | None:
+    """(the window, (monitor name, layout id, zones) it fills now or None), for learning
+    where the user puts windows. None if the arranger doesn't manage that window."""
+    user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+    cfg = resolve_config(cfg, preset)
+    monitors = load_monitors(cfg)
+    w = next((w for w in load_windows(monitors, cfg) if w.hwnd == hwnd), None)
+    if w is None:
+        return None
+    block = zone_block(w)
+    return w, ((block[0].name, block[0].layout_id, block[1]) if block else None)
+
+
+def slot_marks(m: Monitor, cfg: dict) -> dict[int, tuple[str, bool]]:
+    """Zone -> (program, low) of m's `slots` for its current layout."""
+    out = {}
+    for z, value in (cfg.get("slots", {}).get(m.name, {}) or {}).get(m.layout_id, {}).items():
+        program, low = slot_entry(value)
+        if program and str(z).isdigit() and int(z) < len(m.zones):
+            out[int(z)] = (program.lower(), low)
+    return out
+
+
+def plan_new(monitors: list[Monitor], wins: list[Win], cfg: dict, w: Win) -> Placement | None:
+    """Where w, a window that just opened, should go, without moving any other window.
+    None: leave it (maximized, or already alone in a zone block).
+
+    A zone is free if no other window overlaps it. In order: a free zone of its program's
+    `slots`; its rule's zones, then the places the user puts its program; a free zone on
+    its own monitor (the nearest), then on its rule's monitors and `fill_order` (zones not
+    slotted for another program first; an empty monitor with `spans` gets spans["1"]).
+    Nothing free: it covers a zone on its own monitor (a low slot, else an Any tile, else the
+    nearest), as an active window does in plan()."""
+    managed = [m for m in monitors if m.managed]
+    if not managed or w.maximized or w.minimized:
+        return None
+    others = [o for o in wins if o is not w and not o.minimized]
+    free = {m: [z for z, r in enumerate(m.zones) if not any(overlaps(o.frame, r) for o in others)]
+            for m in managed}
+    marks = {m: slot_marks(m, cfg) for m in managed}
+    program = w.process.lower()
+
+    if w.current and w.monitor in free and all(z in free[w.monitor] for z in w.current):
+        mine = all(marks[w.monitor].get(z, (program,))[0] == program for z in w.current)
+        if mine:
+            return None  # opened in a zone block of its own: leave it
+
+    # 1. its program's slots
+    for m in managed:
+        for z, (prog, _low) in sorted(marks[m].items()):
+            if prog == program and z in free[m]:
+                return Placement(m, (z,))
+
+    # 2. its rule's zones, then where the user puts this program (whole block if free)
+    by_name = {}
+    for m in managed:
+        by_name.setdefault(m.name, m)
+        by_name.setdefault(m.model, m)
+    rule_mons = [by_name[n] for n in w.prefer if n in by_name]
+    cands = [(m, (z,)) for m in rule_mons for z in w.prefer_zones if 0 <= z < len(m.zones)]
+    cands += [(m, zs) for m, zs in w.learned if m in free]
+    for m, zs in cands:
+        if all(z in free[m] for z in zs):
+            return Placement(m, tuple(zs))
+
+    # 3. a free zone: its own monitor first
+    c = center(w.frame)
+
+    def best_free(m: Monitor) -> Placement | None:
+        if not free[m]:
+            return None
+        if len(free[m]) == len(m.zones) and (spec := m.spans.get("1")):
+            if spec == "max":
+                return Placement(m, tuple(range(len(m.zones))), maximize=True)
+            if isinstance(spec, list) and len(spec) == 1:
+                return Placement(m, tuple(sorted(spec[0])))
+        z = min(free[m], key=lambda i: (marks[m].get(i, (program,))[0] != program,
+                                        math.dist(center(m.zones[i]), c), i))
+        return Placement(m, (z,))
+
+    fill = [by_name[n] for n in cfg.get("fill_order", []) if n in by_name]
+    own = [w.monitor] if w.monitor.managed else []
+    for m in dict.fromkeys(own + rule_mons + fill + managed):
+        if p := best_free(m):
+            return p
+
+    # 4. nothing free: cover a zone, in front
+    m = w.monitor if w.monitor.managed else (fill or managed)[0]
+    z = min(range(len(m.zones)), key=lambda i: (
+        0 if marks[m].get(i, ("", False))[1] else 1 if i not in marks[m] else 2,
+        math.dist(center(m.zones[i]), c), i))
+    return Placement(m, (z,))
+
+
+def place_new(cfg: dict, hwnd: int, preset: str | None = None, memory=None,
+              dry_run: bool = False) -> dict:
+    """Put a window that just opened in a zone (see plan_new). Other windows stay put."""
+    user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+    cfg = resolve_config(cfg, preset)
+    monitors = load_monitors(cfg)
+    wins = load_windows(monitors, cfg)
+    w = next((w for w in wins if w.hwnd == hwnd), None)
+    if w is None or not w.auto_place:
+        return {"placed": False}
+    if memory is not None:
+        memory.annotate(wins, monitors)
+    p = plan_new(monitors, wins, cfg, w)
+    if p is None:
+        return {"placed": False}
+    action = f"{w.label()} -> {_describe(p)} (opened)"
+    log.info("%s%s", "[dry run] " if dry_run else "", action)
+    if dry_run:
+        return {"placed": True, "dry_run": True, "action": action}
+    fg = user32.GetForegroundWindow()
+    rect = p.mon.work if p.maximize else p.mon.placement_rect(p.zones)
+    ok = move_window(w, rect, p.maximize)
+    if fg and user32.GetForegroundWindow() != fg and not user32.IsIconic(fg):
+        user32.SetForegroundWindow(fg)
+    if ok and memory is not None:
+        memory.placed([(w.hwnd, w.process, (p.mon.name, p.mon.layout_id, p.zones))])
+    return {"placed": ok, "action": action}
 
 
 def monitor_title(m: Monitor) -> str:

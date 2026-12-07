@@ -531,5 +531,154 @@ class AnyTileDistributionAndCycleTests(unittest.TestCase):
         self.assertIs(active.target.mon, self.m1)
 
 
+
+class MemoryPlanTests(unittest.TestCase):
+    """Usage, homes and learned places from window_memory, as the planner sees them."""
+
+    def setUp(self):
+        self.a = make_monitor("A", (0, 0, 3000, 1000),
+                              [(0, 0, 1000, 1000), (1000, 0, 2000, 1000), (2000, 0, 3000, 1000)])
+        self.b = make_monitor("B", (3000, 0, 5000, 1000),
+                              [(3000, 0, 4000, 1000), (4000, 0, 5000, 1000)])
+        self.cfg = {"fill_order": ["A", "B"]}
+
+    def minimized(self, hwnd, proc="x.exe", **kw):
+        return make_win(hwnd, proc, self.a, (10, 10, 500, 500), visible=False, minimized=True, **kw)
+
+    def test_window_goes_home(self):
+        w = self.minimized(1)
+        w.home = (self.b, (1,))
+        arranger.plan([self.a, self.b], [w], self.cfg)
+        self.assertEqual((w.target.mon, w.target.zones), (self.b, (1,)))
+
+    def test_learned_block_taken_whole_when_free(self):
+        w = self.minimized(1)
+        w.learned = [(self.a, (1, 2))]
+        arranger.plan([self.a, self.b], [w], self.cfg)
+        self.assertEqual((w.target.mon, w.target.zones), (self.a, (1, 2)))
+
+    def test_learned_block_partly_taken_gives_one_free_zone_of_it(self):
+        other = make_win(2, "o.exe", self.a, (1000, 0, 2000, 1000), current=(1,))
+        w = self.minimized(1)
+        w.learned = [(self.a, (1, 2))]
+        arranger.plan([self.a, self.b], [other, w], self.cfg)
+        self.assertEqual((w.target.mon, w.target.zones), (self.a, (2,)))
+
+    def test_home_beats_rule_beats_learned(self):
+        w = self.minimized(1, prefer=["A"])
+        w.prefer_zones = [2]
+        w.learned = [(self.a, (0,))]
+        arranger.plan([self.a, self.b], [w], self.cfg)
+        self.assertEqual(w.target.zones, (2,))
+        w2 = self.minimized(1, prefer=["A"])
+        w2.prefer_zones = [2]
+        w2.home = (self.a, (1,))
+        arranger.plan([self.a, self.b], [w2], self.cfg)
+        self.assertEqual(w2.target.zones, (1,))
+
+    def test_busier_window_is_placed_first(self):
+        mon = make_monitor("M", (0, 0, 1000, 1000), [(0, 0, 1000, 1000)])
+        idle = make_win(1, "idle.exe", mon, (0, 0, 10, 10), z=0, visible=False, minimized=True)
+        busy = make_win(2, "busy.exe", mon, (0, 0, 10, 10), z=1, visible=False, minimized=True)
+        busy.usage = 300
+        arranger.plan([mon], [idle, busy], {"fill_order": ["M"]})
+        self.assertIsNotNone(busy.target)
+        self.assertIs(arranger.resolve(idle)[1], busy)
+
+    def test_much_busier_window_covers_idle_one_of_same_priority(self):
+        mon = make_monitor("M", (0, 0, 1000, 1000), [(0, 0, 1000, 1000)])
+        settled = make_win(1, "idle.exe", mon, (0, 0, 1000, 1000), z=0, current=(0,))
+        busy = make_win(2, "busy.exe", mon, (0, 0, 10, 10), z=1, visible=False, minimized=True)
+        busy.usage = 300
+        arranger.plan([mon], [settled, busy], {"fill_order": ["M"]})
+        self.assertIsNotNone(busy.target)
+        self.assertIs(arranger.resolve(settled)[1], busy)  # stays put, behind
+        # slightly busier is not enough: it goes behind instead
+        settled.usage, busy.usage = 200, 300
+        settled.target = busy.target = settled.under = busy.under = None
+        arranger.plan([mon], [settled, busy], {"fill_order": ["M"]})
+        self.assertIs(arranger.resolve(busy)[1], settled)
+
+    def test_busier_window_of_a_program_gets_its_slot(self):
+        cfg = {"fill_order": ["A"], "slots": {"A": {"{a}": {"0": "code.exe"}}}}
+        top = self.minimized(1, "code.exe", z=0)
+        busy = self.minimized(2, "code.exe", z=1)
+        busy.usage = 120
+        arranger.plan([self.a], [top, busy], cfg)
+        self.assertEqual(busy.target.zones, (0,))
+        self.assertTrue(busy.pinned)
+        self.assertFalse(top.pinned)
+
+    def test_homes_lists_final_places(self):
+        w = self.minimized(1)
+        arranger.plan([self.a, self.b], [w], self.cfg)
+        self.assertEqual(arranger.homes([w]), [(1, "x.exe", ("A", "{a}", w.target.zones))])
+
+
+class PlanNewTests(unittest.TestCase):
+    def setUp(self):
+        self.a = make_monitor("A", (0, 0, 3000, 1000),
+                              [(0, 0, 1000, 1000), (1000, 0, 2000, 1000), (2000, 0, 3000, 1000)])
+        self.b = make_monitor("B", (3000, 0, 4000, 1000), [(3000, 0, 4000, 1000)],
+                              spans={"1": "max"})
+        self.mons = [self.a, self.b]
+        self.cfg = {"fill_order": ["A", "B"]}
+
+    def new(self, proc="new.exe", frame=(100, 100, 600, 600), mon=None, **kw):
+        return make_win(99, proc, mon or self.a, frame, active=True, **kw)
+
+    def zone(self, hwnd, z, proc="o.exe"):
+        r = self.a.zones[z]
+        return make_win(hwnd, proc, self.a, r, current=(z,))
+
+    def place(self, w, others, cfg=None):
+        return arranger.plan_new(self.mons, [w, *others], cfg or self.cfg, w)
+
+    def test_free_zone_nearest_on_own_monitor(self):
+        p = self.place(self.new(frame=(1900, 100, 2900, 900)), [self.zone(1, 0)])
+        self.assertEqual((p.mon, p.zones), (self.a, (2,)))
+
+    def test_leaves_a_window_alone_in_a_zone(self):
+        w = self.new(frame=self.a.zones[1], current=(1,))
+        self.assertIsNone(self.place(w, [self.zone(1, 0)]))
+
+    def test_leaves_maximized_window(self):
+        self.assertIsNone(self.place(self.new(maximized=True), []))
+
+    def test_moves_out_of_a_taken_zone(self):
+        w = self.new(frame=self.a.zones[0], current=(0,))
+        p = self.place(w, [self.zone(1, 0)])
+        self.assertEqual(p.zones, (1,))
+
+    def test_own_slot_first_even_on_another_monitor(self):
+        cfg = {**self.cfg, "slots": {"B": {"{a}": {"0": "new.exe"}}}}
+        p = self.place(self.new(), [], cfg)
+        self.assertEqual((p.mon, p.zones, p.maximize), (self.b, (0,), False))
+
+    def test_avoids_another_programs_empty_slot(self):
+        cfg = {**self.cfg, "slots": {"A": {"{a}": {"0": "code.exe"}}}}
+        p = self.place(self.new(frame=(10, 10, 500, 500)), [], cfg)
+        self.assertEqual(p.zones, (1,))
+
+    def test_learned_block(self):
+        w = self.new()
+        w.learned = [(self.a, (1, 2))]
+        p = self.place(w, [self.zone(1, 0)])
+        self.assertEqual(p.zones, (1, 2))
+
+    def test_empty_monitor_with_spans(self):
+        others = [self.zone(i, i) for i in range(3)]
+        p = self.place(self.new(), others)
+        self.assertEqual((p.mon, p.maximize), (self.b, True))
+
+    def test_nothing_free_covers_low_slot_on_own_monitor(self):
+        cfg = {**self.cfg, "slots": {"A": {"{a}": {"0": "o.exe", "2": {"program": "glm.exe",
+                                                                      "priority": "low"}}}}}
+        others = [self.zone(1, 0), self.zone(2, 1, "p.exe"), self.zone(3, 2, "glm.exe"),
+                  make_win(4, "q.exe", self.b, (3000, 0, 4000, 1000), current=(0,))]
+        p = self.place(self.new(frame=(10, 10, 900, 900)), others, cfg)
+        self.assertEqual((p.mon, p.zones), (self.a, (2,)))
+
+
 if __name__ == "__main__":
     unittest.main()

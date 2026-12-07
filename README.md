@@ -170,11 +170,26 @@ Press the same key again within 15 seconds (`arrange.cycle_window_s`) and window
 same program trade places, so hidden ones come forward in turn. The first press
 only tidies. Windows that find no free tile go on top of tiles marked low priority.
 
+Between presses the daemon watches your windows (each switch is `true` unless set to `false`
+under `arrange`):
+
+- `learn`: it notes which windows you use most and where you snap or drag each program.
+  A tidy then puts busy windows first and sends windows back to where they were, or to where
+  you usually put that program.
+- `place_new`: a window that opens goes straight to a free tile (its program's tile, your usual
+  tile for it, else the nearest free one). Other windows stay put. A rule with
+  `"place_new": false` leaves that program's windows alone.
+- `restore_displays`: when monitors sleep or a TV is switched off and Windows piles the windows
+  onto the remaining screens, they go back where they were once that monitor setup returns.
+
+`GET /memory` shows what it has learned; `POST /displays/restore` puts windows back now.
+
 ```
 cd daemon
 python arranger.py --list      # what it sees
 python arranger.py --dry-run   # what it would do
 python arranger.py --dry-run --cycle   # what a repeat press would do
+python display_restore.py --list       # monitor setup and the window positions it would save
 ```
 
 ## Use from anything else

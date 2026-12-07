@@ -29,6 +29,8 @@ G-key ─(iCUE SDK key event)→ daemon ─(sends Ctrl+Alt+Shift+Fn)→ VS Code 
   `GET /context` → foreground program, front window, windows, dark keys
 - `POST /led` with `"window": id` sets a state that shows only while that window is in front
 - `POST /arrange {"dry_run"?: bool}` – tidy windows (see below)
+- `POST /displays/restore {"dry_run"?}` – windows back to this monitor setup's snapshot;
+  `GET /memory` – learned places, usage, saved setups
 - `POST /reload` – re-read config.json (400 and keeps the old one if invalid)
 - `POST /macro {"key"}` – run that key's action now
 - `POST /quit` – shut down cleanly (`gkeys_daemon.py --stop`)
@@ -167,6 +169,32 @@ the whole desktop: **every window visible, moving as few as possible.**
 - Voicemeeter (not resizable) is never moved and its area isn't reserved; overlap is accepted.
 - Elevated windows can't be moved by a non-elevated daemon (logged, skipped).
 - Always try `python arranger.py --list` / `--dry-run` first; they move nothing.
+
+### Between presses (`window_events.py`, `window_memory.py`, `display_restore.py`)
+Switches under `arrange`, all default `true`: `learn`, `place_new`, `restore_displays`.
+- `window_events.WindowEvents`: WinEvent hooks (foreground, show, destroy, location change) on
+  their own thread; the callback only queues. A worker reports focus, moves that settled for
+  0.8 s (not within 3 s of the window opening), windows never seen before 1 s after they show,
+  and closed ones. Callbacks run one at a time on that worker.
+- `window_memory.WindowMemory` (`window-memory.json` next to the config): seconds in front per
+  window (half-life 15 min), each window's home (last zone block, by the user or a tidy), and
+  learned places per program + monitor + layout id (only the user's moves; half-life 7 days,
+  counts from score 1.5, i.e. two recent placements). `annotate()` fills `Win.usage/home/learned`.
+- Planner: `pick` tries home, rule zones, learned blocks (whole block if free, else one free zone
+  of it), then the nearest zone; `order` = active's monitor, home, rule monitors, learned, fill.
+  Unsettled windows go busiest first within a priority, a slot goes to its program's busiest
+  window, and `outranks()` lets a window ≥ 60 s and 2× busier cover one of the same priority.
+- Learning (`App._on_moved`): only the front window, not moved by us (`arranger.OWN_MOVES`, set
+  by `move_window` and the restore), and only while `displays.stable()` (no monitor change for 10 s).
+- New windows (`arranger.plan_new` / `place_new`): nobody else moves. Already alone in a zone
+  block of its own, or maximized → left. Else its program's free slot, rule zones, learned
+  blocks, a free zone (own monitor, rule monitors, `fill_order`; other programs' slots last;
+  an empty monitor with `spans["1"]` gets that), else covers a zone on its own monitor (low slot,
+  Any tile, nearest). Uses the preset of the last tidy. Skipped while a tidy runs.
+- `display_restore.DisplayRestore` (`displays.json`): polls the monitor setup every 2 s. Once a
+  setup has been stable 10 s, every 5 s it saves where each window is; when a known setup comes
+  back (settled 3 s) it moves windows back, except those the user moved since and reused
+  handles. Not on the daemon's first look (a restart). Snapshots are tied to the logon session.
 
 Monitors here: DEL4080 (left) and SAM0BC9 (primary) – "Horizontal 2" (two halves);
 DELD070 – vertical 1440×2560, "Vertical 3"; ACI28A3 – ASUS 4K, 7 zones (last resort);

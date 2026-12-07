@@ -295,6 +295,67 @@ class ReloadTests(unittest.TestCase):
         self.app.wheel.configure.assert_called_once_with(wheel)
 
 
+class WindowEventTests(unittest.TestCase):
+    """Window events: what is learned, what is placed (no hooks, no real windows)."""
+
+    def setUp(self):
+        folder = Path(tempfile.mkdtemp(prefix="gk events "))
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        self.path = folder / "config.json"
+        self.path.write_text(json.dumps(CONFIG), encoding="utf-8")
+        self.app = daemon.App(self.path, daemon.load_config(self.path))
+        self.app.displays.stable = mock.Mock(return_value=True)
+        self.win = mock.Mock(process="code.exe")
+        self.app.arrange.place_of = mock.Mock(return_value=(self.win, ("A", "{a}", (0,))))
+        self.app.arrange.place_new = mock.Mock()
+        self.addCleanup(daemon.arranger.OWN_MOVES.clear)
+
+    def moved(self, hwnd=5, front=5):
+        with mock.patch.object(daemon.arranger.user32, "GetForegroundWindow", return_value=front), \
+             mock.patch.object(daemon, "_get_ancestor", return_value=front):
+            self.app._on_moved(hwnd)
+
+    def test_learns_the_users_move_of_the_front_window(self):
+        self.moved()
+        self.assertIsNotNone(self.app.memory.user_moved(5))
+        self.assertEqual(self.app.memory._homes[5], ("code.exe", ("A", "{a}", (0,))))
+        self.assertTrue(self.path.with_name("window-memory.json").exists())
+
+    def test_ignores_background_windows_our_moves_and_monitor_changes(self):
+        self.moved(hwnd=5, front=6)
+        daemon.arranger.OWN_MOVES[5] = daemon.time.monotonic()
+        self.moved()
+        daemon.arranger.OWN_MOVES.clear()
+        self.app.displays.stable.return_value = False
+        self.moved()
+        self.app.cfg = dict(CONFIG, arrange={"learn": False})
+        self.app.displays.stable.return_value = True
+        self.moved()
+        self.assertIsNone(self.app.memory.user_moved(5))
+
+    def test_new_windows_are_placed_unless_switched_off(self):
+        self.app._on_new(7)
+        self.app.arrange.place_new.assert_called_once_with(7)
+        self.app.cfg = dict(CONFIG, arrange={"place_new": False})
+        self.app._on_new(8)
+        self.app.arrange.place_new.assert_called_once()
+
+    def test_restore_follows_config(self):
+        self.assertTrue(self.app.displays.enabled)
+        self.path.write_text(json.dumps(dict(CONFIG, arrange={"restore_displays": False})),
+                             encoding="utf-8")
+        self.app.wheel, self.app.hotkeys = mock.Mock(), mock.Mock()
+        self.app.hotkeys.set.return_value = []
+        self.app.reload()
+        self.assertFalse(self.app.displays.enabled)
+
+    def test_switches_must_be_booleans(self):
+        problems = macros.validate_config(dict(CONFIG, arrange={
+            "learn": 1, "place_new": "no", "restore_displays": None,
+            "rules": [{"process": "x.exe", "place_new": 0}]}))
+        self.assertEqual(len(problems), 4, problems)
+
+
 class SnapTests(unittest.TestCase):
     def test_types_the_windows_snap_shortcut(self):
         for direction in macros.SNAP_DIRECTIONS:

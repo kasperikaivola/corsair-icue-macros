@@ -21,6 +21,9 @@ localhost HTTP API:
                   {"id": "w1", "keys": null}                   -> forget the window
     GET  /context                                              -> windows, and what is dark
     POST /arrange {"dry_run": false}                           -> tidy windows (arranger.py)
+    POST /displays/restore {"dry_run": false}                  -> windows back to where they were
+                                                                  in this monitor setup
+    GET  /memory                                               -> learned places, usage, setups
     POST /reload                                               -> re-read config.json
     POST /macro {"key": "G1"}                                  -> run a key's action
     POST /quit                                                 -> shut the daemon down
@@ -70,8 +73,11 @@ from cuesdk import (
 import app_paths
 import arranger
 import autostart
+import display_restore
 import macros
 import volume
+import window_events
+import window_memory
 
 log = logging.getLogger("gkeys")
 
@@ -544,18 +550,23 @@ class Lights:
 
 
 class Arrange:
-    """Runs arranger.arrange() one at a time and flashes the configured G-key."""
+    """Runs arranger.arrange() one at a time and flashes the configured G-key.
+    The lock is shared with everything else that moves windows (display restore)."""
 
-    def __init__(self, cfg: dict, lights: Lights):
-        self.cfg, self.lights = cfg, lights
+    def __init__(self, cfg: dict, lights: Lights, memory=None):
+        self.cfg, self.lights, self.memory = cfg, lights, memory
         self.lock = threading.Lock()
+        self.preset: str | None = None  # of the last tidy: new windows follow its slots
 
     def __call__(self, dry_run: bool = False, preset: str | None = None,
                  cycle: bool = False) -> dict:
         if not self.lock.acquire(blocking=False):
             return {"error": "already arranging"}
         try:
-            result = arranger.arrange(self.cfg, dry_run, preset=preset, cycle=cycle)
+            result = arranger.arrange(self.cfg, dry_run, preset=preset, cycle=cycle,
+                                      memory=self.memory)
+            if not dry_run:
+                self.preset = preset
         except Exception as e:  # noqa: BLE001 - e.g. FancyZones files missing
             log.exception("arrange failed")
             result = {"error": str(e)}
@@ -565,6 +576,29 @@ class Arrange:
         if led and not dry_run:
             self.lights.flash(led, "failed" if "error" in result else "success")
         return result
+
+    def _preset(self) -> str | None:
+        try:
+            arranger.resolve_config(self.cfg, self.preset)
+            return self.preset
+        except ValueError:  # renamed or removed since
+            return None
+
+    def place_new(self, hwnd: int) -> dict:
+        """A window just opened: give it a zone, unless a tidy is running (it does that)."""
+        if not self.lock.acquire(blocking=False):
+            return {"placed": False}
+        try:
+            return arranger.place_new(self.cfg, hwnd, self._preset(), self.memory)
+        except Exception:  # noqa: BLE001
+            log.exception("placing a new window failed")
+            return {"placed": False}
+        finally:
+            self.lock.release()
+
+    def place_of(self, hwnd: int):
+        """(window, place) for learning where the user put it; None if not ours to manage."""
+        return arranger.window_place(self.cfg, hwnd, self._preset())
 
 
 # ---- macros and config ---------------------------------------------------
@@ -585,7 +619,16 @@ class App:
     def __init__(self, path: Path, cfg: dict):
         self.path, self.cfg = path, cfg
         self.lights = Lights(cfg)
-        self.arrange = Arrange(cfg.get("arrange", {}), self.lights)
+        # what windows did between presses; kept next to the config, like its backup
+        self.memory = window_memory.WindowMemory(path.with_name("window-memory.json"))
+        self.arrange = Arrange(cfg.get("arrange", {}), self.lights, self.memory)
+        self.displays = display_restore.DisplayRestore(
+            path.with_name("displays.json"), user_moved=self.memory.user_moved,
+            lock=self.arrange.lock)
+        self.events = window_events.WindowEvents(
+            on_focus=self._on_focus, on_moved=self._on_moved, on_new=self._on_new,
+            on_closed=self.memory.forget)
+        self._apply_window_settings(cfg)
         self.hotkeys = macros.Hotkeys(self.on_hotkey)
         self.wheel = volume.VolumeWheel()
         self._reload_lock = threading.Lock()
@@ -621,6 +664,8 @@ class App:
         self.hotkeys.start()
         self.apply_hotkeys()
         self.wheel.start(self.cfg.get("volume_wheel"))
+        self.events.start()
+        self.displays.start()
         threading.Thread(target=self._press_loop, name="presses", daemon=True).start()
 
     def _press_loop(self) -> None:
@@ -632,9 +677,47 @@ class App:
                 threading.Thread(target=self.on_hotkey, args=(f"G{n}",), daemon=True).start()
 
     def stop(self) -> None:
+        self.events.stop()
+        self.displays.stop()
+        self.memory.save(force=True)
         self.wheel.stop()
         self.hotkeys.stop()
         self.lights.stop()
+
+    # ---- window events (window_events thread) ----------------------------
+
+    def _apply_window_settings(self, cfg: dict) -> None:
+        self.displays.enabled = (cfg.get("arrange") or {}).get("restore_displays", True) is not False
+
+    def _on_focus(self, hwnd: int) -> None:
+        self.memory.focused(hwnd, arranger.process_name(hwnd) if hwnd else "")
+        self.memory.save()
+
+    def _on_moved(self, hwnd: int) -> None:
+        """Learn where the user puts windows: only the window in front, moved by someone
+        other than us, while the monitors aren't changing (Windows moves windows then)."""
+        if (self.cfg.get("arrange") or {}).get("learn", True) is False:
+            return
+        if arranger.moved_by_us(hwnd):
+            return
+        fg = arranger.user32.GetForegroundWindow()
+        if not fg or (_get_ancestor(fg, GA_ROOTOWNER) or fg) != hwnd:
+            return
+        if not self.displays.stable():
+            return
+        found = self.arrange.place_of(hwnd)
+        if found is None:
+            return
+        w, place = found
+        self.memory.user_placed(hwnd, w.process, place)
+        self.memory.save()
+
+    def _on_new(self, hwnd: int) -> None:
+        if (self.cfg.get("arrange") or {}).get("place_new", True) is False:
+            return
+        if not self.displays.stable():
+            return  # windows reappearing with a monitor: the restore puts them back
+        self.arrange.place_new(hwnd)
 
     def apply_hotkeys(self) -> list[str]:
         combos = {n: k["trigger"] for n, k in self.cfg.get("keys", {}).items()
@@ -656,6 +739,7 @@ class App:
             if cfg.get("volume_wheel") != old.get("volume_wheel"):
                 self.wheel.configure(cfg.get("volume_wheel"))
             self.arrange.cfg = cfg.get("arrange", {})
+            self._apply_window_settings(cfg)
             self.clear_arrange_cycle()
             warnings += self.apply_hotkeys()
             log.info("Config reloaded")
@@ -737,6 +821,10 @@ def make_handler(app: App):
                 return self._send(200, lights.snapshot())
             if self.path == "/context":
                 return self._send(200, lights.context_snapshot())
+            if self.path == "/memory":
+                return self._send(200, {**app.memory.describe(),
+                                        "monitor_setups": app.displays.snapshot_info(),
+                                        "monitor_setup": app.displays.current})
             if self.path == "/health":
                 return self._send(200, {
                     "session": int(lights.session_state),
@@ -745,6 +833,7 @@ def make_handler(app: App):
                     "gkeys": sorted(lights.available),
                     "macro_keys": lights.macro_keys,
                     "volume_wheel": app.wheel.active,
+                    "monitor_setup": app.displays.current,
                     "elevated": is_elevated(),
                     "pid": os.getpid(),
                 })
@@ -753,7 +842,8 @@ def make_handler(app: App):
         def do_POST(self):
             try:
                 # A web page could POST here; browsers always add Origin, our clients don't.
-                guarded = ("/macro", "/reload", "/arrange", "/quit", "/restart")
+                guarded = ("/macro", "/reload", "/arrange", "/quit", "/restart",
+                           "/displays/restore")
                 if self.path in guarded and self.headers.get("origin"):
                     return self._send(403, {"error": "not allowed from a browser"})
                 length = int(self.headers.get("content-length") or 0)
@@ -818,6 +908,9 @@ def make_handler(app: App):
                     if not dry_run and "error" not in result:
                         app.clear_arrange_cycle()
                     return self._send(500 if "error" in result else 200, result)
+                if self.path == "/displays/restore":
+                    actions = app.displays.restore(dry_run=bool(body.get("dry_run")))
+                    return self._send(200, {"actions": actions})
                 if self.path == "/clear":
                     lights.clear()
                     return self._send(200, {"ok": True})

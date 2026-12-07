@@ -7,3 +7,5 @@ vscode-extension/out/
 *.bak
 /build/
 /dist/
+daemon/window-memory.json
+daemon/displays.json
