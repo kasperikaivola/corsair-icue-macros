@@ -85,6 +85,13 @@ G-key ─(iCUE SDK key event)→ daemon ─(sends Ctrl+Alt+Shift+Fn)→ VS Code 
   `CorsairGetDevices` right after the reconnect can block for hours (seen 2026-12-02). Ending
   the session releases it (`CE_NotConnected`). The render-loop watchdog (`Lights._watchdog`)
   logs every thread's stack after `STALL_S` of no frames, then disconnects and reconnects.
+- **Only once:** a disconnect races the call stuck inside the DLL. On 2026-12-08 (no sleep) a
+  `set_led_colors` hung, every new session then hung in `get_devices`, and the 13th disconnect
+  corrupted the heap (`0xc0000374`, process gone, nothing logged). So if the loop is stuck
+  again within `SETTLE_S` of the reconnect, `Lights.wedged` is set (no more disconnects, not
+  even in `stop()`) and `App.restart_after_stall` starts a successor as `/restart` does, then
+  `os._exit`. At most `STALL_RESTARTS_MAX` per hour (env `GKEYS_STALL_RESTARTS`, inherited);
+  beyond that the daemon stays up unlit.
   Right after iCUE starts, `get_devices` returns no devices; init retries every `INIT_RETRY_S`.
 - Uncaught thread exceptions are logged via `threading.excepthook` (pythonw has no stderr).
 

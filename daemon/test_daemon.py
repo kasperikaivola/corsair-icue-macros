@@ -679,10 +679,11 @@ class FakeSdk:
 
     OK = daemon.CorsairError.CE_Success
 
-    def __init__(self, keyboards_after=0, hang_once=False):
+    def __init__(self, keyboards_after=0, hang_once=False, hang_always=False):
         self.keyboards_after = keyboards_after  # calls that return no devices first
         self.hang = threading.Event() if hang_once else None
-        self.connects = 0
+        self.hang_always = hang_always  # every session's get_devices hangs (2026-12-08)
+        self.connects = self.disconnects = 0
         self.cb = None
         self.session_state_changed_event_handler = None
 
@@ -694,10 +695,13 @@ class FakeSdk:
     def connect(self, cb):
         self.cb, self.connects = cb, self.connects + 1
         self.session_state_changed_event_handler = object()
+        if self.hang_always:
+            self.hang = threading.Event()
         self._fire(daemon.CorsairSessionState.CSS_Connected)
         return self.OK
 
     def disconnect(self):
+        self.disconnects += 1
         self.session_state_changed_event_handler = None
         if self.hang:
             self.hang.set()  # ending the session releases the stuck call
@@ -705,9 +709,11 @@ class FakeSdk:
         return self.OK
 
     def get_devices(self, _filter):
-        if self.hang and not self.hang.is_set():
-            self.hang.wait(10)
-            self.hang = None
+        hang = self.hang
+        if hang and not hang.is_set():
+            hang.wait(10)
+            if not self.hang_always:
+                self.hang = None
             return None, daemon.CorsairError.CE_NotConnected
         if self.keyboards_after:
             self.keyboards_after -= 1
@@ -741,15 +747,19 @@ class FakeSdk:
 class SessionTests(unittest.TestCase):
     """The keyboard comes back by itself after iCUE restarts or the PC sleeps."""
 
-    def start(self, sdk, watchdog=False):
+    def start(self, sdk, watchdog=False, on_wedged=None):
         lights = daemon.Lights(CONFIG)
         lights.sdk = sdk
         lights._front_window = lambda: (0, "")
+        lights.on_wedged = on_wedged
         self.addCleanup(lights._stop.set)
+        if sdk.hang_always:
+            self.addCleanup(lambda: sdk.hang and sdk.hang.set())  # let the render thread go
         lights.sdk.connect(lights._on_session_state)
         threading.Thread(target=lights._render_loop, daemon=True).start()
         if watchdog:
-            threading.Thread(target=lights._watchdog, args=(0.05, 0.3), daemon=True).start()
+            threading.Thread(target=lights._watchdog, args=(0.05, 0.3, 5.0),
+                             daemon=True).start()
         return lights
 
     def wait_connected(self, lights, timeout=5.0):
@@ -773,6 +783,21 @@ class SessionTests(unittest.TestCase):
             self.assertTrue(self.wait_connected(lights))
         self.assertEqual(sdk.connects, 2)
         self.assertTrue(any("stuck" in m and "get_devices" in m for m in logs.output))
+        self.assertFalse(lights.wedged)
+
+    def test_stuck_again_in_the_new_session_hands_over_instead_of_disconnecting(self):
+        # 2026-12-08: every new session hung, and a disconnect every 20 s racing the
+        # stuck call corrupted the heap on the 13th try.
+        sdk, wedged = FakeSdk(hang_always=True), threading.Event()
+        with self.assertLogs("gkeys", "INFO") as logs:
+            lights = self.start(sdk, watchdog=True, on_wedged=wedged.set)
+            self.assertTrue(wedged.wait(5))
+            daemon.time.sleep(0.5)  # more stalled polls: still no more disconnects
+        self.assertTrue(lights.wedged)
+        self.assertEqual((sdk.connects, sdk.disconnects), (2, 1))
+        self.assertTrue(any("needs a new process" in m for m in logs.output))
+        lights.stop()
+        self.assertEqual(sdk.disconnects, 1)  # stopping doesn't race the stuck call either
 
     def test_a_failing_frame_does_not_stop_the_loop(self):
         lights = self.start(FakeSdk())
@@ -783,6 +808,43 @@ class SessionTests(unittest.TestCase):
         beat = lights._beat
         daemon.time.sleep(1.2)  # failing frames slow to 1 s, then it is back to normal
         self.assertGreater(lights._beat, beat)
+
+
+class StallRestartTests(unittest.TestCase):
+    """A daemon whose SDK is stuck for good starts a fresh one, but not endlessly."""
+
+    def setUp(self):
+        self.app = daemon.App(Path("unused.json"), dict(CONFIG))
+        self.app.server = mock.Mock()
+        self.app.check_successor = mock.Mock()
+        env = mock.patch.dict(daemon.os.environ, {daemon.STALL_RESTARTS_ENV: ""})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_restarts_and_counts_for_the_successor(self):
+        with self.assertLogs("gkeys", "WARNING"):
+            self.app.restart_after_stall()
+        self.assertTrue(self.app.restart_requested)
+        self.app.server.shutdown.assert_called_once()
+        self.assertEqual(len(daemon.stall_restarts()), 1)
+
+    def test_gives_up_after_too_many_within_an_hour(self):
+        now = daemon.time.time()
+        old = [now - 4000] * 5  # over an hour ago: don't count
+        recent = [now - 60] * daemon.STALL_RESTARTS_MAX
+        daemon.os.environ[daemon.STALL_RESTARTS_ENV] = ",".join(
+            f"{t:.0f}" for t in old + recent)
+        with self.assertLogs("gkeys", "ERROR"):
+            self.app.restart_after_stall()
+        self.assertFalse(self.app.restart_requested)
+        self.app.server.shutdown.assert_not_called()
+
+    def test_broken_successor_keeps_this_one_up(self):
+        self.app.check_successor.side_effect = RuntimeError("broken")
+        with self.assertRaises(RuntimeError):  # the watchdog logs it
+            self.app.restart_after_stall()
+        self.assertFalse(self.app.restart_requested)
+        self.assertEqual(daemon.stall_restarts(), [])
 
 
 if __name__ == "__main__":

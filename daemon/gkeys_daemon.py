@@ -52,6 +52,7 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
@@ -94,6 +95,9 @@ PREVIEW_S = 10.0  # a color preview ends by itself unless it is sent again
 GA_ROOTOWNER = 3  # a dialog counts as the window that owns it
 INIT_RETRY_S = 2.0  # connected but no keyboard yet (iCUE still starting): try again
 STALL_S = 15.0  # render loop silent this long -> log where every thread is
+SETTLE_S = 120.0  # stuck again this soon after a new session -> only a new process helps
+STALL_RESTARTS_ENV = "GKEYS_STALL_RESTARTS"  # epoch times of such restarts, for the successor
+STALL_RESTARTS_MAX = 3  # per hour; beyond that the daemon stays up without lighting
 
 
 def thread_stacks() -> str:
@@ -166,6 +170,10 @@ class Lights:
         self._beat = time.monotonic()  # the render loop's last turn
         self._retry_at: float | None = None  # when to look for the keyboard again
         self._missing_logged = False  # "No keyboard found" once per connection
+        # The SDK stays stuck even in new sessions: no more disconnects (each one races
+        # the stuck call inside the DLL and can corrupt the heap); `on_wedged` is called.
+        self.wedged = False
+        self.on_wedged: Callable[[], None] | None = None
 
     # ---- SDK session -----------------------------------------------------
 
@@ -176,26 +184,47 @@ class Lights:
         threading.Thread(target=self._render_loop, name="render", daemon=True).start()
         threading.Thread(target=self._watchdog, name="watchdog", daemon=True).start()
 
-    def _watchdog(self, poll_s: float = 5.0, stall_s: float = STALL_S) -> None:
+    def _watchdog(self, poll_s: float = 5.0, stall_s: float = STALL_S,
+                  settle_s: float = SETTLE_S) -> None:
         """After resuming from sleep, CorsairGetDevices can block for hours after the
         session reconnects. Ending the session releases it (it returns CE_NotConnected),
-        so a stuck render loop gets a fresh session; the reconnect then re-inits."""
+        so a stuck render loop gets a fresh session; the reconnect then re-inits.
+
+        That is done once. If the loop is stuck again within `settle_s` of the new
+        session, the SDK in this process is beyond repair (seen 2026-12-08: every new
+        session hung in get_devices, and the 13th disconnect corrupted the heap), so
+        the watchdog hands over to `on_wedged` instead of disconnecting again."""
         reported, last_reset = False, None
         while not self._stop.wait(poll_s):
             now = time.monotonic()
             stalled = now - self._beat
             if stalled <= stall_s:
                 if reported:
-                    reported, last_reset = False, None
+                    reported = False
                     log.info("Render loop running again")
+                # Frames right after a reset don't count: the released call returns,
+                # and the next one may hang the same way.
+                if last_reset is not None and now - last_reset > settle_s:
+                    last_reset = None
                 continue
             if not reported:
                 reported = True
                 log.error("Render loop stuck for %.0f s (iCUE session %s):\n%s",
                           stalled, self.session_state, thread_stacks())
-            if last_reset is None or now - last_reset > max(stall_s, 60.0):
+            if self.wedged:
+                continue
+            if last_reset is None:
                 last_reset = now
                 self._reconnect()
+            else:
+                self.wedged = True
+                log.error("Stuck again %.0f s after a new iCUE session: the SDK needs a "
+                          "new process", now - last_reset)
+                if self.on_wedged:
+                    try:
+                        self.on_wedged()
+                    except Exception:  # noqa: BLE001 - the daemon stays up, unlit
+                        log.exception("Handling the stuck SDK failed")
 
     def _reconnect(self) -> None:
         log.warning("Reconnecting to iCUE to release the stuck call")
@@ -211,6 +240,8 @@ class Lights:
 
     def stop(self) -> None:
         self._stop.set()
+        if self.wedged:
+            return  # a disconnect would race the stuck call (heap corruption)
         # cuesdk 4.0.84 drops its ctypes callback *before* CorsairDisconnect, and the
         # DLL then fires a final state change into freed memory (0xC000001D crash).
         # Holding our own reference keeps the callback alive for the call.
@@ -643,6 +674,7 @@ class App:
         self.restart_requested = False
         self.server = None  # set by main(); the tray stops it
         self.tray: tray.Tray | None = None
+        self.lights.on_wedged = self.restart_after_stall
 
     def check_successor(self) -> None:
         """Run the successor's --check, so a broken edit never replaces a working daemon."""
@@ -707,6 +739,23 @@ class App:
             return
         self.restart_requested = True
         self.quit()
+
+    def restart_after_stall(self) -> None:
+        """The iCUE SDK is stuck for good in this process (Lights.on_wedged, on the
+        watchdog thread): hand over to a fresh daemon, unless that already happened
+        too often lately (then iCUE itself is the problem; hotkeys keep working)."""
+        now = time.time()
+        recent = [t for t in stall_restarts() if now - t < 3600]
+        if len(recent) >= STALL_RESTARTS_MAX:
+            log.error("Restarted %d times within an hour for a stuck iCUE SDK; staying up "
+                      "without lighting. Restarting iCUE may help", len(recent))
+            return
+        self.check_successor()  # a broken successor: raises, and this one stays up
+        os.environ[STALL_RESTARTS_ENV] = ",".join(f"{t:.0f}" for t in [*recent, now])
+        log.warning("Restarting the daemon to get a working iCUE SDK")
+        self.restart_requested = True
+        if self.server:
+            self.server.shutdown()  # main() then starts the successor
 
     def tray_status(self) -> str:
         lights = self.lights
@@ -1052,6 +1101,17 @@ def restart_running(config: Path, wait_s: float = 20) -> bool:
     return False
 
 
+def stall_restarts() -> list[float]:
+    """When earlier daemons restarted for a stuck SDK (passed down in the environment)."""
+    out = []
+    for part in os.environ.get(STALL_RESTARTS_ENV, "").split(","):
+        try:
+            out.append(float(part))
+        except ValueError:
+            pass
+    return out
+
+
 def successor_command(argv: list[str]) -> list[str]:
     """The command line that starts this daemon again with the same arguments. It
     already has (or was refused) admin rights, so the copy doesn't ask for them again."""
@@ -1241,6 +1301,11 @@ def main() -> None:
         except OSError as e:
             log.error("Could not start the successor: %s", e)
             raise SystemExit(1) from e
+    if app.lights.wedged:
+        # A thread is still inside the SDK DLL: skip interpreter shutdown, which
+        # would unload what that call is using.
+        logging.shutdown()
+        os._exit(0)
 
 
 if __name__ == "__main__":
